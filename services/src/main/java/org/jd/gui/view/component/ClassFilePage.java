@@ -41,6 +41,7 @@ public class ClassFilePage extends TypePage {
     protected int maximumLineNumber = -1;
     protected volatile long decompileVersion = 0L;
     protected volatile Future<?> decompileFuture;
+    protected volatile String lastDecompilePreferenceKey;
 
     static {
         // Early class loading
@@ -70,15 +71,22 @@ public class ClassFilePage extends TypePage {
     }
 
     public void decompile(Map<String, String> preferences) {
+        final Map<String, String> prefs = (preferences == null)
+                ? Collections.<String, String>emptyMap()
+                : new HashMap<>(preferences);
+        String preferenceKey = getPreferenceValue(prefs, REALIGN_LINE_NUMBERS, false)
+                + "|" + getPreferenceValue(prefs, ESCAPE_UNICODE_CHARACTERS, false);
+        if (preferenceKey.equals(lastDecompilePreferenceKey)) {
+            return;
+        }
+        lastDecompilePreferenceKey = preferenceKey;
         final long version = ++decompileVersion;
         Future<?> previous = decompileFuture;
         decompileFuture = null;
         if (previous != null) {
-            previous.cancel(true);
+            // 协作式取消：避免中断正在读取共享 ZIP FileSystem 的任务
+            previous.cancel(false);
         }
-        final Map<String, String> prefs = (preferences == null)
-                ? Collections.<String, String>emptyMap()
-                : new HashMap<>(preferences);
         final Container.Entry targetEntry = entry;
 
         if (disposed) {
@@ -127,7 +135,7 @@ public class ClassFilePage extends TypePage {
             // Format internal name
             String entryPath = targetEntry.getPath();
             assert entryPath.endsWith(".class");
-            String entryInternalName = entryPath.substring(0, entryPath.length() - 6); // 6 = ".class".length()
+            String entryInternalName = org.jd.gui.util.container.ContainerEntryUtil.getInternalName(targetEntry);
 
             // 每个任务使用独立反编译器实例，避免共享状态
             new ClassFileToJavaSourceDecompiler().decompile(loader, printer, entryInternalName, configuration);
@@ -159,8 +167,7 @@ public class ClassFilePage extends TypePage {
             setShowMisalignment(data.showMisalignment);
             scrollPane.setLineNumbersEnabled(data.lineNumbersEnabled);
             maximumLineNumber = data.maxLineNumber;
-            textArea.setText(data.text);
-            textArea.setCaretPosition(0);
+            setText(data.text);
         } finally {
             caret.setUpdatePolicy(updatePolicy);
         }
@@ -213,7 +220,7 @@ public class ClassFilePage extends TypePage {
             // Format internal name
             String entryPath = entry.getPath();
             assert entryPath.endsWith(".class");
-            String entryInternalName = entryPath.substring(0, entryPath.length() - 6); // 6 = ".class".length()
+            String entryInternalName = org.jd.gui.util.container.ContainerEntryUtil.getInternalName(entry);
 
             // Decompile class file
             new ClassFileToJavaSourceDecompiler().decompile(loader, printer, entryInternalName, configuration);
@@ -307,7 +314,7 @@ public class ClassFilePage extends TypePage {
         Future<?> future = decompileFuture;
         decompileFuture = null;
         if (future != null) {
-            future.cancel(true);
+            future.cancel(false);
         }
         super.dispose();
     }

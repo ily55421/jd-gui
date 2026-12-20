@@ -163,7 +163,7 @@ public class ClassFileIndexerProvider extends AbstractIndexerProvider {
         protected String name;
 
         public ClassIndexer(IndexContext context) {
-            super(Opcodes.ASM7);
+            super(Opcodes.ASM9);
             this.context = context;
             this.fieldIndexer = new FieldIndexer(context, context.annotationIndexer);
             this.methodIndexer = new MethodIndexer(context, context.annotationIndexer);
@@ -227,7 +227,7 @@ public class ClassFileIndexerProvider extends AbstractIndexerProvider {
         protected IndexContext context;
 
         SignatureIndexer(IndexContext context) {
-            super(Opcodes.ASM7);
+            super(Opcodes.ASM9);
             this.context = context;
         }
 
@@ -238,7 +238,7 @@ public class ClassFileIndexerProvider extends AbstractIndexerProvider {
         protected IndexContext context;
 
         public AnnotationIndexer(IndexContext context) {
-            super(Opcodes.ASM7);
+            super(Opcodes.ASM9);
             this.context = context;
         }
 
@@ -256,7 +256,7 @@ public class ClassFileIndexerProvider extends AbstractIndexerProvider {
         protected AnnotationIndexer annotationIndexer;
 
         public FieldIndexer(IndexContext context, AnnotationIndexer annotationIndexer) {
-            super(Opcodes.ASM7);
+            super(Opcodes.ASM9);
             this.context = context;
             this.annotationIndexer = annotationIndexer;
         }
@@ -279,7 +279,7 @@ public class ClassFileIndexerProvider extends AbstractIndexerProvider {
         protected AnnotationIndexer annotationIndexer;
 
         public MethodIndexer(IndexContext context, AnnotationIndexer annotationIndexer) {
-            super(Opcodes.ASM7);
+            super(Opcodes.ASM9);
             this.context = context;
             this.annotationIndexer = annotationIndexer;
         }

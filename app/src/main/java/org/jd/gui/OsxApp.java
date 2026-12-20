@@ -7,21 +7,28 @@
 
 package org.jd.gui;
 
-import com.apple.eawt.Application;
+import java.awt.Desktop;
 
 public class OsxApp extends App {
 
-    @SuppressWarnings("unchecked")
     public static void main(String[] args) {
-        // Create an instance of the mac OSX Application class
-        Application application = Application.getApplication();
-
         App.main(args);
 
-        // Add an handle invoked when the application is asked to open a list of files
-        application.setOpenFileHandler(e -> controller.openFiles(e.getFiles()));
+        if (Desktop.isDesktopSupported()) {
+            Desktop desktop = Desktop.getDesktop();
 
-        // Add an handle invoked when the application is asked to quit
-        application.setQuitHandler((e, r) -> System.exit(0));
+            if (desktop.isSupported(Desktop.Action.APP_OPEN_FILE)) {
+                desktop.setOpenFileHandler(e -> controller.openFiles(e.getFiles()));
+            }
+
+            if (desktop.isSupported(Desktop.Action.APP_QUIT_HANDLER)) {
+                desktop.setQuitHandler((e, response) -> {
+                    if (controller != null) {
+                        controller.dispose();
+                    }
+                    System.exit(0);
+                });
+            }
+        }
     }
 }

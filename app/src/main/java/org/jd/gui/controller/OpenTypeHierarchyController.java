@@ -77,7 +77,7 @@ public class OpenTypeHierarchyController implements IndexesChangeListener {
         Future<?> previous = currentFuture;
         currentFuture = null;
         if (previous != null) {
-            previous.cancel(true);
+            previous.cancel(false);
         }
 
         final Collection<Future<Indexes>> futuresSnapshot = this.collectionOfFutureIndexes;
@@ -106,7 +106,7 @@ public class OpenTypeHierarchyController implements IndexesChangeListener {
         Future<?> future = currentFuture;
         currentFuture = null;
         if (future != null) {
-            future.cancel(true);
+            future.cancel(false);
         }
     }
 

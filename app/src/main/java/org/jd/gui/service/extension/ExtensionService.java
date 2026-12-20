@@ -26,9 +26,17 @@ public class ExtensionService {
     }
 
     protected ExtensionService() {
+        this(resolveBaseDirectory());
+    }
+
+    protected ExtensionService(File baseDirectory) {
+        extensionClassLoader = ExtensionService.class.getClassLoader();
+
+        if (baseDirectory == null) {
+            return;
+        }
+
         try {
-            URI jarUri = ExtensionService.class.getProtectionDomain().getCodeSource().getLocation().toURI();
-            File baseDirectory = new File(jarUri).getParentFile();
             File extDirectory = new File(baseDirectory, "ext");
 
             if (extDirectory.exists() && extDirectory.isDirectory()) {
@@ -37,7 +45,7 @@ public class ExtensionService {
                 searchJarAndMetaInf(urls, extDirectory);
 
                 if (!urls.isEmpty()) {
-                    URL[] array = urls.toArray(new URL[urls.size()]);
+                    URL[] array = urls.toArray(new URL[0]);
                     Arrays.sort(array, URL_COMPARATOR);
                     extensionClassLoader = new URLClassLoader(array, ExtensionService.class.getClassLoader());
                 }
@@ -45,8 +53,16 @@ public class ExtensionService {
         } catch (Exception e) {
             assert ExceptionUtil.printStackTrace(e);
         }
+    }
 
-        extensionClassLoader = ExtensionService.class.getClassLoader();
+    protected static File resolveBaseDirectory() {
+        try {
+            URI jarUri = ExtensionService.class.getProtectionDomain().getCodeSource().getLocation().toURI();
+            return new File(jarUri).getParentFile();
+        } catch (Exception e) {
+            assert ExceptionUtil.printStackTrace(e);
+            return null;
+        }
     }
 
     protected void searchJarAndMetaInf(List<URL> urls, File directory) throws Exception {
@@ -55,7 +71,13 @@ public class ExtensionService {
         if (metaInf.exists() && metaInf.isDirectory()) {
             urls.add(directory.toURI().toURL());
         } else {
-            for (File child : directory.listFiles()) {
+            File[] children = directory.listFiles();
+
+            if (children == null) {
+                return;
+            }
+
+            for (File child : children) {
                 if (child.isDirectory()) {
                     searchJarAndMetaInf(urls, child);
                 } else if (child.getName().toLowerCase().endsWith(".jar")) {

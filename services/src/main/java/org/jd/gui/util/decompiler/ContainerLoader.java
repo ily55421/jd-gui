@@ -29,11 +29,14 @@ public class ContainerLoader implements Loader {
     protected Container.Entry getEntry(String internalPath) {
         String path = internalPath + ".class";
 
-        if (entry.getPath().equals(path)) {
+        if (entry.getPath().equals(path) || internalPath.equals(org.jd.gui.util.container.ContainerEntryUtil.getInternalName(entry))) {
             return entry;
         }
         for (Container.Entry e : entry.getParent().getChildren()) {
-            if (e.getPath().equals(path)) {
+            if (e.isDirectory() || !e.getPath().endsWith(".class")) {
+                continue;
+            }
+            if (e.getPath().equals(path) || internalPath.equals(org.jd.gui.util.container.ContainerEntryUtil.getInternalName(e))) {
                 return e;
             }
         }

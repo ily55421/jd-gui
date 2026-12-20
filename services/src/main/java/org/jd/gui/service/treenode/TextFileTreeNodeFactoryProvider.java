@@ -102,7 +102,7 @@ public class TextFileTreeNodeFactoryProvider extends FileTreeNodeFactoryProvider
             Future<?> future = loadFuture;
             loadFuture = null;
             if (future != null) {
-                future.cancel(true);
+            future.cancel(false);
             }
         }
 

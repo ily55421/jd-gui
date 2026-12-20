@@ -353,7 +353,7 @@ public abstract class TypePage extends CustomLineNumbersPage implements UriGetta
         Future<?> previous = linkFuture;
         linkFuture = null;
         if (previous != null) {
-            previous.cancel(true);
+            previous.cancel(false);
         }
         if (referencesSnapshot.isEmpty()) {
             return;
@@ -422,7 +422,7 @@ public abstract class TypePage extends CustomLineNumbersPage implements UriGetta
         Future<?> future = linkFuture;
         linkFuture = null;
         if (future != null) {
-            future.cancel(true);
+            future.cancel(false);
         }
     }
 

@@ -137,7 +137,7 @@ public class ImageFileTreeNodeFactoryProvider extends FileTreeNodeFactoryProvide
             Future<?> future = loadFuture;
             loadFuture = null;
             if (future != null) {
-                future.cancel(true);
+            future.cancel(false);
             }
         }
 

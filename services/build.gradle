@@ -1,17 +1,18 @@
 apply plugin: 'java'
 
 dependencies {
-    compile 'com.fifesoft:rsyntaxtextarea:3.0.4'
-    compile 'org.ow2.asm:asm:7.1'
-    compile 'org.jd:jd-core:' + parent.jdCoreVersion
-    compile project(':api')
-    testCompile 'junit:junit:4.12'
+    implementation "com.fifesoft:rsyntaxtextarea:${rootProject.rsyntaxtextareaVersion}"
+    implementation "org.ow2.asm:asm:${rootProject.asmVersion}"
+    implementation "org.jd:jd-core:${rootProject.jdCoreVersion}"
+    implementation project(':api')
+    implementation "org.antlr:antlr4-runtime:${rootProject.antlrVersion}"
+    testImplementation "junit:junit:${rootProject.junitVersion}"
 }
 
-version = parent.version
+version = rootProject.version
 
 // ANTLR //
-ext.antlr4 = [
+def antlrSettings = [
         antlrSource: 'src/main/antlr',
         destinationDir: 'src-generated/antlr/java',
         grammarPackage: 'org.jd.gui.util.parser.antlr'
@@ -19,49 +20,46 @@ ext.antlr4 = [
 
 configurations {
     antlr4 {
-        description = "ANTLR4"
+        canBeConsumed = false
+        canBeResolved = true
+        description = 'ANTLR4 tool classpath'
     }
 }
 
 dependencies {
-    compile 'org.antlr:antlr4-runtime:4.5'
-    antlr4 'org.antlr:antlr4:4.5'
+    antlr4 "org.antlr:antlr4:${rootProject.antlrVersion}"
 }
 
-task antlr4OutputDir() {
-    mkdir antlr4.destinationDir
+sourceSets {
+    main {
+        java {
+            srcDir antlrSettings.destinationDir
+        }
+    }
 }
 
-task antlr4GenerateGrammarSource(dependsOn: antlr4OutputDir, type: JavaExec) {
+tasks.register('antlr4GenerateGrammarSource', JavaExec) {
     description = 'Generates Java sources from ANTLR4 grammars.'
+    inputs.dir file(antlrSettings.antlrSource)
+    outputs.dir file(antlrSettings.destinationDir)
 
-    inputs.dir file(antlr4.antlrSource)
-    outputs.dir file(antlr4.destinationDir)
+    def grammars = fileTree(antlrSettings.antlrSource).include('**/*.g4')
+    def packagePath = antlrSettings.grammarPackage.replace('.', '/')
+    def targetDir = file("${antlrSettings.destinationDir}/${packagePath}")
 
-    def grammars = fileTree(antlr4.antlrSource).include('**/*.g4')
-    def pkg = antlr4.grammarPackage.replaceAll("\\.", "/")
+    doFirst {
+        targetDir.mkdirs()
+    }
 
-    main = 'org.antlr.v4.Tool'
+    mainClass = 'org.antlr.v4.Tool'
     classpath = configurations.antlr4
-    args = ['-o', "${antlr4.destinationDir}/${pkg}", '-package', antlr4.grammarPackage, grammars.files].flatten()
+    args = ['-o', targetDir.absolutePath, '-package', antlrSettings.grammarPackage] + grammars.files.sort { it.name }.collect { it.absolutePath }
 }
 
-compileJava {
-    dependsOn antlr4GenerateGrammarSource
-    source antlr4.destinationDir
+tasks.named('compileJava') {
+    dependsOn tasks.named('antlr4GenerateGrammarSource')
 }
 
-clean {
+tasks.named('clean') {
     delete 'src-generated'
 }
-
-idea.module {
-    sourceDirs += file(antlr4.destinationDir)
-}
-ideaModule.dependsOn antlr4GenerateGrammarSource
-
-eclipse.classpath.file.withXml { xml ->
-    def node = xml.asNode()
-    node.appendNode( 'classpathentry', [ kind: 'src', path: antlr4.destinationDir])
-}
-eclipseClasspath.dependsOn antlr4GenerateGrammarSource

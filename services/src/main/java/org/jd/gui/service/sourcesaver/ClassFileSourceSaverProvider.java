@@ -91,7 +91,7 @@ public class ClassFileSourceSaverProvider extends AbstractSourceSaverProvider {
             // Format internal name
             String entryPath = entry.getPath();
             assert entryPath.endsWith(".class");
-            String entryInternalName = entryPath.substring(0, entryPath.length() - 6); // 6 = ".class".length()
+            String entryInternalName = org.jd.gui.util.container.ContainerEntryUtil.getInternalName(entry);
 
             // Decompile class file
             DECOMPILER.decompile(loader, printer, entryInternalName, configuration);

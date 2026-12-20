@@ -61,7 +61,7 @@ public class ModuleInfoFilePage extends ClassFilePage {
             // Format internal name
             String entryPath = targetEntry.getPath();
             assert entryPath.endsWith(".class");
-            String entryInternalName = entryPath.substring(0, entryPath.length() - 6); // 6 = ".class".length()
+            String entryInternalName = org.jd.gui.util.container.ContainerEntryUtil.getInternalName(targetEntry);
 
             // Decompile class file
             new org.jd.core.v1.ClassFileToJavaSourceDecompiler().decompile(loader, printer, entryInternalName);

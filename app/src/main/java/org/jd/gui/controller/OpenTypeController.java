@@ -114,7 +114,7 @@ public class OpenTypeController implements IndexesChangeListener {
         Future<?> future = currentFuture;
         currentFuture = null;
         if (future != null) {
-            future.cancel(true);
+            future.cancel(false);
         }
         if (!disposed) {
             openTypeView.hideWaitCursor();
@@ -162,7 +162,7 @@ public class OpenTypeController implements IndexesChangeListener {
         Future<?> previous = currentFuture;
         currentFuture = null;
         if (previous != null) {
-            previous.cancel(true);
+            previous.cancel(false);
         }
         if (disposed) {
             return;

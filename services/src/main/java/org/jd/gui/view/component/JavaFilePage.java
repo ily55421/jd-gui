@@ -42,7 +42,7 @@ public class JavaFilePage extends TypePage {
         Future<?> previous = analyzeFuture;
         analyzeFuture = null;
         if (previous != null) {
-            previous.cancel(true);
+            previous.cancel(false);
         }
         final Container.Entry targetEntry = entry;
 
@@ -127,7 +127,7 @@ public class JavaFilePage extends TypePage {
         Future<?> future = analyzeFuture;
         analyzeFuture = null;
         if (future != null) {
-            future.cancel(true);
+            future.cancel(false);
         }
         super.dispose();
     }

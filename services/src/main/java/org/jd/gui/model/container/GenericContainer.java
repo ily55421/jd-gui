@@ -254,7 +254,7 @@ public class GenericContainer implements Container {
             try {
                 tmpFile.delete();
                 Files.copy(fsPath, tmpPath, StandardCopyOption.REPLACE_EXISTING);
-                subFileSystem = FileSystems.newFileSystem(tmpPath, null);
+                subFileSystem = FileSystems.newFileSystem(tmpPath, (ClassLoader) null);
 
                 if (subFileSystem != null) {
                     GenericContainer top = topContainer();
