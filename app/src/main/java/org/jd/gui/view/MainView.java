@@ -14,9 +14,9 @@ import org.jd.gui.model.configuration.Configuration;
 import org.jd.gui.model.history.History;
 import org.jd.gui.service.platform.PlatformService;
 import org.jd.gui.util.exception.ExceptionUtil;
+import org.jd.gui.view.component.FindPanel;
 import org.jd.gui.view.component.IconButton;
 import org.jd.gui.view.component.panel.MainTabbedPanel;
-
 import javax.swing.*;
 import javax.swing.border.Border;
 import javax.swing.event.ChangeEvent;
@@ -31,6 +31,7 @@ import java.awt.event.KeyEvent;
 import java.io.File;
 import java.net.URI;
 import java.util.Arrays;
+import org.jd.gui.util.swing.UiTokens;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -48,11 +49,7 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
     protected Action backwardAction;
     protected Action forwardAction;
     protected MainTabbedPanel mainTabbedPanel;
-    protected Box findPanel;
-    protected JComboBox findComboBox;
-    protected JCheckBox findCaseSensitive;
-    protected Color findBackgroundColor;
-    protected Color findErrorBackgroundColor;
+    protected FindPanel findPanel;
     protected JLabel statusLabel;
 
     public MainView(
@@ -92,6 +89,7 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
         invokeLater(() -> {
             mainFrame = new JFrame("Java Decompiler");
             mainFrame.setIconImages(Arrays.asList(getImage("/org/jd/gui/images/jd_icon_32.png"), getImage("/org/jd/gui/images/jd_icon_64.png"), getImage("/org/jd/gui/images/jd_icon_128.png")));
+            mainFrame.getAccessibleContext().setAccessibleName("Java Decompiler");
             mainFrame.setMinimumSize(new Dimension(Constants.MINIMAL_WIDTH, Constants.MINIMAL_HEIGHT));
             mainFrame.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
             mainFrame.addWindowListener(new java.awt.event.WindowAdapter() {
@@ -101,99 +99,15 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
             });
 
             // Find panel //
-            Action findNextAction = newAction("Next", newImageIcon("/org/jd/gui/images/next_nav.png"), true, findNextActionListener);
-            findPanel = Box.createHorizontalBox();
-            findPanel.setVisible(false);
-            findPanel.add(new JLabel("Find: "));
-            findComboBox = new JComboBox();
-            findComboBox.setEditable(true);
-            JComponent editorComponent = (JComponent)findComboBox.getEditor().getEditorComponent();
-            final javax.swing.Timer findTimer = new javax.swing.Timer(200, e -> findCriteriaChangedCallback.run());
-            findTimer.setRepeats(false);
-            editorComponent.addKeyListener(new KeyAdapter() {
-                protected String lastStr = "";
-
-                @Override
-                public void keyReleased(KeyEvent e) {
-                    switch (e.getKeyCode()) {
-                        case KeyEvent.VK_ESCAPE:
-                            if (findTimer.isRunning()) {
-                                findTimer.stop();
-                            }
-                            findPanel.setVisible(false);
-                            break;
-                        case KeyEvent.VK_ENTER:
-                            if (findTimer.isRunning()) {
-                                findTimer.stop();
-                            }
-                            String str = getFindText();
-                            if (str.length() > 1) {
-                                int index = ((DefaultComboBoxModel)findComboBox.getModel()).getIndexOf(str);
-                                if(index != -1 ) {
-                                    findComboBox.removeItemAt(index);
-                                }
-                                findComboBox.insertItemAt(str, 0);
-                                findComboBox.setSelectedIndex(0);
-                                findNextAction.actionPerformed(null);
-                            }
-                            break;
-                        default:
-                            str = getFindText();
-                            if (! lastStr.equals(str)) {
-                                lastStr = str;
-                                if (findTimer.isRunning()) {
-                                    findTimer.stop();
-                                }
-                                // 200ms 防抖，避免逐字符全量查找/高亮大文档
-                                findTimer.restart();
-                            }
-                    }
-                }
-            });
-            editorComponent.setOpaque(true);
-            findComboBox.setBackground(this.findBackgroundColor = editorComponent.getBackground());
-            this.findErrorBackgroundColor = Color.decode(configuration.getPreferences().get("JdGuiPreferences.errorBackgroundColor"));
-
-            findPanel.add(findComboBox);
-            findPanel.add(Box.createHorizontalStrut(5));
-            JToolBar toolBar = new JToolBar();
-            toolBar.setFloatable(false);
-            toolBar.setRollover(true);
-
-            IconButton findNextButton = new IconButton("Next", newAction(newImageIcon("/org/jd/gui/images/next_nav.png"), true, findNextActionListener));
-            toolBar.add(findNextButton);
-
-            toolBar.add(Box.createHorizontalStrut(5));
-
-            IconButton findPreviousButton = new IconButton("Previous", newAction(newImageIcon("/org/jd/gui/images/prev_nav.png"), true, findPreviousActionListener));
-            toolBar.add(findPreviousButton);
-
-            findPanel.add(toolBar);
-            findCaseSensitive = new JCheckBox();
-            findCaseSensitive.setAction(newAction("Case sensitive", true, findCaseSensitiveActionListener));
-            findPanel.add(findCaseSensitive);
-            findPanel.add(Box.createHorizontalGlue());
-
-            IconButton findCloseButton = new IconButton(newAction(null, null, true, e -> findPanel.setVisible(false)));
-            findCloseButton.setContentAreaFilled(false);
-            findCloseButton.setIcon(newImageIcon("/org/jd/gui/images/close.gif"));
-            findCloseButton.setRolloverIcon(newImageIcon("/org/jd/gui/images/close_active.gif"));
-            findPanel.add(findCloseButton);
-
-            if (PlatformService.getInstance().isMac()) {
-                findPanel.setBorder(BorderFactory.createEmptyBorder(0, 10, 10, 10));
-                Border border = BorderFactory.createEmptyBorder();
-                findNextButton.setBorder(border);
-                findPreviousButton.setBorder(border);
-                findCloseButton.setBorder(border);
-            } else {
-                findPanel.setBorder(BorderFactory.createEmptyBorder(2, 10, 2, 2));
-            }
-
+            Color findErrorBackgroundColor = Color.decode(configuration.getPreferences().get("JdGuiPreferences.errorBackgroundColor"));
+            findPanel = new FindPanel(
+                    findNextActionListener, findPreviousActionListener, findCaseSensitiveActionListener,
+                    findCriteriaChangedCallback, findErrorBackgroundColor, this::hideFindPanelAndRestoreFocus);
             // Actions //
             boolean browser = Desktop.isDesktopSupported() ? Desktop.getDesktop().isSupported(Desktop.Action.BROWSE) : false;
             Action openAction = newAction("Open File...", newImageIcon("/org/jd/gui/images/open.png"), true, "Open a file", openActionListener);
             closeAction = newAction("Close", false, closeActionListener);
+            JToolBar toolBar;
             Action saveAction = newAction("Save", newImageIcon("/org/jd/gui/images/save.png"), false, saveActionListener);
             Action saveAllSourcesAction = newAction("Save All Sources", newImageIcon("/org/jd/gui/images/save_all.png"), false, saveAllSourcesActionListener);
             Action exportJavaProjectAction = newAction("Export Java Project...", newImageIcon("/org/jd/gui/images/war_obj.gif"), false, "Export the current WAR/JAR as a Maven project", exportJavaProjectActionListener);
@@ -277,6 +191,7 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
             toolBar = new JToolBar();
             toolBar.setFloatable(false);
             toolBar.setRollover(true);
+            toolBar.getAccessibleContext().setAccessibleName("Main toolbar");
             toolBar.add(new IconButton(openAction));
             toolBar.addSeparator();
             toolBar.add(new IconButton(openTypeAction));
@@ -291,6 +206,7 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
             panel.add(toolBar, BorderLayout.PAGE_START);
 
             mainTabbedPanel = new MainTabbedPanel(api);
+            mainTabbedPanel.getTabbedPane().getAccessibleContext().setAccessibleName("Main tabs");
             mainTabbedPanel.getPageChangedListeners().add(new PageChangeListener() {
                 protected JComponent currentPage = null;
 
@@ -368,6 +284,7 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
             statusLabel.setBorder(org.jd.gui.util.swing.UiTokens.statusBarBorder());
             statusLabel.setForeground(org.jd.gui.util.swing.UiTokens.mutedForeground());
             statusLabel.setOpaque(true);
+            statusLabel.getAccessibleContext().setAccessibleName("Status");
             mainFrame.add(statusLabel, BorderLayout.SOUTH);
         });
     }
@@ -403,21 +320,61 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
     }
 
     public void showFindPanel() {
-        invokeLater(() -> {
-            findPanel.setVisible(true);
-            findComboBox.requestFocus();
-        });
+        invokeLater(() -> findPanel.showAndFocus());
     }
 
     public void setFindBackgroundColor(boolean wasFound) {
+        invokeLater(() -> findPanel.setFound(wasFound));
+    }
+
+    public void setFindStatus(String message, boolean error) {
+        invokeLater(() -> findPanel.setMatchStatus(message, error));
+    }
+
+    protected void hideFindPanelAndRestoreFocus() {
         invokeLater(() -> {
-            findComboBox.getEditor().getEditorComponent().setBackground(wasFound ? findBackgroundColor : findErrorBackgroundColor);
+            findPanel.setVisible(false);
+            T page = getSelectedMainPanel();
+            if (page != null) {
+                page.requestFocusInWindow();
+            }
         });
     }
 
     public <T extends JComponent & UriGettable> void addMainPanel(String title, Icon icon, String tip, T component) {
         invokeLater(() -> {
             mainTabbedPanel.addPage(title, icon, tip, component);
+        });
+    }
+
+    /**
+     * 用真实内容面板替换加载占位页（同一 EDT 任务内完成，避免闪烁）。
+     * 占位页已被用户关闭时放弃替换并释放新面板，避免后台加载重新打开标签页。
+     */
+    public <T extends JComponent & UriGettable> void replaceMainPanel(JComponent oldPanel, String title, Icon icon, String tip, T component) {
+        invokeLater(() -> {
+            if ((oldPanel != null) && (mainTabbedPanel.getTabbedPane().indexOfComponent(oldPanel) < 0)) {
+                if (component instanceof Disposable) {
+                    try {
+                        ((Disposable)component).dispose();
+                    } catch (Exception e) {
+                        assert ExceptionUtil.printStackTrace(e);
+                    }
+                }
+                return;
+            }
+            if (oldPanel != null) {
+                mainTabbedPanel.removeComponent(oldPanel);
+            }
+            mainTabbedPanel.addPage(title, icon, tip, component);
+        });
+    }
+
+    public void removeMainPanel(Component component) {
+        invokeLater(() -> {
+            if (component != null) {
+                mainTabbedPanel.removeComponent(component);
+            }
         });
     }
 
@@ -455,17 +412,12 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
     }
 
     public String getFindText() {
-        Document doc = ((JTextField)findComboBox.getEditor().getEditorComponent()).getDocument();
-
-        try {
-            return doc.getText(0, doc.getLength());
-        } catch (BadLocationException e) {
-            assert ExceptionUtil.printStackTrace(e);
-            return "";
-        }
+        return findPanel.getText();
     }
 
-    public boolean getFindCaseSensitive() { return findCaseSensitive.isSelected(); }
+    public boolean getFindCaseSensitive() {
+        return findPanel.getCaseSensitive();
+    }
 
     public void updateHistoryActions() {
         invokeLater(() -> {

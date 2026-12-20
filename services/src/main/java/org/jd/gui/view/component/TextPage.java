@@ -16,6 +16,7 @@ import org.jd.gui.util.io.NewlineOutputStream;
 
 import java.awt.datatransfer.StringSelection;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 
@@ -47,6 +48,7 @@ public class TextPage extends AbstractTextPage implements ContentCopyable, Conte
             writer.write(textArea.getText());
         } catch (IOException e) {
             assert ExceptionUtil.printStackTrace(e);
+            throw new UncheckedIOException("Failed to write text content", e);
         }
     }
 }

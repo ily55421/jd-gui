@@ -55,9 +55,8 @@ public class App {
                 } catch (Exception ee) {
                     assert ExceptionUtil.printStackTrace(ee);
                 }
-           }
-
-            // Create main controller and show main frame
+            }
+            org.jd.gui.util.swing.EdtWatchdog.startIfEnabled();
             controller = new MainController(configuration);
             controller.show(newList(args));
 		}

@@ -20,7 +20,10 @@ import org.jd.gui.view.data.TreeNodeBean;
 import javax.swing.*;
 import javax.swing.tree.DefaultMutableTreeNode;
 import java.io.File;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
 import java.util.regex.Pattern;
 
 public class ModuleInfoFileTreeNodeFactoryProvider extends ClassFileTreeNodeFactoryProvider {
@@ -53,24 +56,22 @@ public class ModuleInfoFileTreeNodeFactoryProvider extends ClassFileTreeNodeFact
             super(entry, null, userObject, pageAndTipFactory);
         }
 
-        // --- TreeNodeExpandable --- //
         @Override
-        public void populateTreeNode(API api) {
-            if (!initialized) {
-                removeAllChildren();
-                // Create type node
-                TypeFactory typeFactory = api.getTypeFactory(entry);
-
-                if (typeFactory != null) {
-                    Collection<Type> types = typeFactory.make(api, entry);
-
-                    for (Type type : types) {
-                        add(new BaseTreeNode(entry, type.getName(), new TreeNodeBean(type.getDisplayTypeName(), MODULE_FILE_ICON), factory));
-                    }
-                }
-
-                initialized = true;
+        public List<DefaultMutableTreeNode> computeChildNodes(API api) {
+            if (initialized) {
+                return Collections.emptyList();
             }
+            ArrayList<DefaultMutableTreeNode> result = new ArrayList<>();
+            TypeFactory typeFactory = api.getTypeFactory(entry);
+
+            if (typeFactory != null) {
+                Collection<Type> types = typeFactory.make(api, entry);
+
+                for (Type type : types) {
+                    result.add(new BaseTreeNode(entry, type.getName(), new TreeNodeBean(type.getDisplayTypeName(), MODULE_FILE_ICON), factory));
+                }
+            }
+            return result;
         }
     }
 

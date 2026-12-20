@@ -82,6 +82,24 @@ public class GenericContainer implements Container {
     }
 
     protected synchronized void registerOwnedFileSystem(FileSystem fileSystem, Path temporaryFile) {
+        // 容器已关闭（异步树加载/嵌套归档创建晚于关闭）：立即释放，避免 FileSystem/临时文件泄漏
+        if (disposed) {
+            if ((fileSystem != null) && fileSystem.isOpen()) {
+                try {
+                    fileSystem.close();
+                } catch (IOException ignore) {
+                    // 忽略关闭失败
+                }
+            }
+            if (temporaryFile != null) {
+                try {
+                    Files.deleteIfExists(temporaryFile);
+                } catch (IOException ignore) {
+                    // 忽略临时文件清理失败
+                }
+            }
+            return;
+        }
         if ((fileSystem != null) && !ownedFileSystems.contains(fileSystem)) {
             ownedFileSystems.add(fileSystem);
         }

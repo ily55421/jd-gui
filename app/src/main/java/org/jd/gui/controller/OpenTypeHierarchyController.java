@@ -9,6 +9,10 @@ package org.jd.gui.controller;
 
 import org.jd.gui.api.API;
 import org.jd.gui.api.feature.IndexesChangeListener;
+import org.jd.gui.util.concurrent.TaskGroup;
+import org.jd.gui.util.concurrent.TaskHandle;
+import org.jd.gui.util.concurrent.TaskManager;
+import org.jd.gui.util.concurrent.TaskType;
 import org.jd.gui.api.model.Container;
 import org.jd.gui.api.model.Indexes;
 import org.jd.gui.util.net.UriUtil;
@@ -39,7 +43,8 @@ public class OpenTypeHierarchyController implements IndexesChangeListener {
     protected volatile Container.Entry lastEntry;
     protected volatile String lastTypeName;
     protected volatile long requestId = 0L;
-    protected volatile Future<?> currentFuture;
+    protected final TaskGroup taskGroup = TaskManager.getInstance().scope("open-type-hierarchy-controller");
+    protected volatile TaskHandle<Void> currentFuture;
     protected volatile boolean disposed = false;
 
     public OpenTypeHierarchyController(API api, ScheduledExecutorService executor, JFrame mainFrame) {
@@ -74,22 +79,23 @@ public class OpenTypeHierarchyController implements IndexesChangeListener {
         this.lastTypeName = typeName;
 
         final long req = ++requestId;
-        Future<?> previous = currentFuture;
+        TaskHandle<Void> previous = currentFuture;
         currentFuture = null;
         if (previous != null) {
             previous.cancel(false);
         }
 
         final Collection<Future<Indexes>> futuresSnapshot = this.collectionOfFutureIndexes;
-        final BooleanSupplier cancelled = () -> disposed || (req != requestId) || Thread.currentThread().isInterrupted();
 
         openTypeHierarchyView.showLoading(entry, typeName);
 
-        currentFuture = executor.submit(() -> {
+        currentFuture = TaskManager.getInstance().submit(taskGroup, "hierarchy", TaskType.ANALYSIS, ctx -> {
+            final BooleanSupplier cancelled = () -> ctx.isCancellationRequested() || disposed
+                    || (req != requestId) || Thread.currentThread().isInterrupted();
             OpenTypeHierarchyView.HierarchyModel model =
                     OpenTypeHierarchyView.buildHierarchy(api, futuresSnapshot, entry, typeName, cancelled);
             if (model == null || cancelled.getAsBoolean()) {
-                return;
+                return null;
             }
             SwingUtilities.invokeLater(() -> {
                 if (disposed || (req != requestId)) {
@@ -97,17 +103,22 @@ public class OpenTypeHierarchyController implements IndexesChangeListener {
                 }
                 openTypeHierarchyView.showModel(model);
             });
+            return null;
         });
+        if (currentFuture.isRejected()) {
+            openTypeHierarchyView.showLoading(entry, typeName);
+        }
     }
 
     public void dispose() {
         disposed = true;
         requestId++;
-        Future<?> future = currentFuture;
+        TaskHandle<Void> future = currentFuture;
         currentFuture = null;
         if (future != null) {
             future.cancel(false);
         }
+        taskGroup.dispose();
     }
 
     protected void onTypeSelected(Point leftBottom, Collection<Container.Entry> entries, String typeName) {

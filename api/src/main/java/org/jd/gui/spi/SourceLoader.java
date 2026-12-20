@@ -18,4 +18,10 @@ public interface SourceLoader {
     String loadSource(API api, Container.Entry entry);
 
     File loadSourceFile(API api, Container.Entry entry);
+
+    /**
+     * 容器关闭时释放该 provider 持有的缓存条目与临时文件。
+     */
+    default void dispose(Container container) {
+    }
 }

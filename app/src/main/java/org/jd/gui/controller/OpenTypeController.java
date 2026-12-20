@@ -12,8 +12,14 @@ import org.jd.gui.api.feature.IndexesChangeListener;
 import org.jd.gui.api.model.Container;
 import org.jd.gui.api.model.Indexes;
 import org.jd.gui.api.model.Type;
+import org.jd.gui.api.model.TypeSummary;
 import org.jd.gui.spi.TypeFactory;
 import org.jd.gui.util.concurrent.BoundedCache;
+import org.jd.gui.util.concurrent.SingleFlightCache;
+import org.jd.gui.util.concurrent.TaskGroup;
+import org.jd.gui.util.concurrent.TaskHandle;
+import org.jd.gui.util.concurrent.TaskManager;
+import org.jd.gui.util.concurrent.TaskType;
 import org.jd.gui.util.exception.ExceptionUtil;
 import org.jd.gui.util.net.UriUtil;
 import org.jd.gui.view.OpenTypeView;
@@ -44,10 +50,13 @@ public class OpenTypeController implements IndexesChangeListener {
     protected OpenTypeView openTypeView;
     protected SelectLocationController selectLocationController;
 
-    protected long indexesVersion = 0L;
+    protected volatile long indexesVersion = 0L;
     protected final BoundedCache<String, Map<String, Collection>> cache;
+    protected final BoundedCache<String, TypeSummary> summaryCache;
+    protected final SingleFlightCache<String, TypeSummary> summarySingleFlight = new SingleFlightCache<>();
+    protected final TaskGroup taskGroup = TaskManager.getInstance().scope("open-type-controller");
     protected final javax.swing.Timer debounceTimer;
-    protected Future<?> currentFuture;
+    protected TaskHandle<Void> currentFuture;
     protected volatile long requestId = 0L;
     protected volatile boolean disposed = false;
 
@@ -61,6 +70,7 @@ public class OpenTypeController implements IndexesChangeListener {
         selectLocationController = new SelectLocationController(api, mainFrame);
         // Create result cache (线程安全、按条目数与估算权重双上限)
         cache = new BoundedCache<>(CACHE_MAX_ENTRIES, CACHE_MAX_WEIGHT, OpenTypeController::estimateWeight);
+        summaryCache = new BoundedCache<>(2048, 1_000_000L, value -> 1L);
         debounceTimer = new javax.swing.Timer(SEARCH_DEBOUNCE_MS, e -> {
             ((javax.swing.Timer)e.getSource()).stop();
             updateList(openTypeView.getPattern());
@@ -76,6 +86,7 @@ public class OpenTypeController implements IndexesChangeListener {
         long version = Indexes.collectionVersion(this.collectionOfFutureIndexes);
         if (version != indexesVersion) {
             cache.clear();
+            summaryCache.clear();
             indexesVersion = version;
         }
         updateList(openTypeView.getPattern());
@@ -111,7 +122,7 @@ public class OpenTypeController implements IndexesChangeListener {
         if (debounceTimer.isRunning()) {
             debounceTimer.stop();
         }
-        Future<?> future = currentFuture;
+        TaskHandle<Void> future = currentFuture;
         currentFuture = null;
         if (future != null) {
             future.cancel(false);
@@ -124,7 +135,9 @@ public class OpenTypeController implements IndexesChangeListener {
     public void dispose() {
         disposed = true;
         cancelSearch();
+        taskGroup.dispose();
         cache.clear();
+        summaryCache.clear();
     }
 
     protected boolean isStale(long request) {
@@ -159,7 +172,7 @@ public class OpenTypeController implements IndexesChangeListener {
         if (debounceTimer.isRunning()) {
             debounceTimer.stop();
         }
-        Future<?> previous = currentFuture;
+        TaskHandle<Void> previous = currentFuture;
         currentFuture = null;
         if (previous != null) {
             previous.cancel(false);
@@ -180,13 +193,14 @@ public class OpenTypeController implements IndexesChangeListener {
         final BooleanSupplier cancelled = () -> isStale(req);
 
         openTypeView.showWaitCursor();
-        currentFuture = executor.submit(() -> {
+        currentFuture = TaskManager.getInstance().submit(taskGroup, "open-type-list", TaskType.SEARCH, ctx -> {
+            final BooleanSupplier workCancelled = () -> ctx.isCancellationRequested() || cancelled.getAsBoolean();
             Map<String, Collection<Container.Entry>> result = new HashMap<>();
 
             try {
                 for (Future<Indexes> futureIndexes : futuresSnapshot) {
-                    if (cancelled.getAsBoolean()) {
-                        return;
+                    if (workCancelled.getAsBoolean()) {
+                        return null;
                     }
                     if (futureIndexes.isDone() && !futureIndexes.isCancelled()) {
                         Indexes indexes = futureIndexes.get();
@@ -203,15 +217,15 @@ public class OpenTypeController implements IndexesChangeListener {
                                 int patternLength = query.length();
 
                                 if (patternLength == 1) {
-                                    match(query.charAt(0), index, matchingEntries, cancelled);
+                                    match(query.charAt(0), index, matchingEntries, workCancelled);
                                 } else {
                                     String lastKey = getPrefixCacheKey(key);
                                     Map<String, Collection> lastResult = cache.get(lastKey);
-                                    match(regExpPattern, (lastResult != null) ? lastResult : index, matchingEntries, cancelled);
+                                    match(regExpPattern, (lastResult != null) ? lastResult : index, matchingEntries, workCancelled);
                                 }
 
-                                if (cancelled.getAsBoolean()) {
-                                    return;
+                                if (workCancelled.getAsBoolean()) {
+                                    return null;
                                 }
                                 cache.put(key, matchingEntries);
                                 merge(result, matchingEntries);
@@ -223,14 +237,14 @@ public class OpenTypeController implements IndexesChangeListener {
                 assert ExceptionUtil.printStackTrace(e);
             }
 
-            if (cancelled.getAsBoolean()) {
-                return;
+            if (workCancelled.getAsBoolean()) {
+                return null;
             }
 
             // 后台构建轻量展示模型：只解析前 80 条，且不在 EDT 执行类型解析
-            final Update update = buildUpdate(api, result, cancelled);
-            if (update == null || cancelled.getAsBoolean()) {
-                return;
+            final Update update = buildUpdate(api, result, workCancelled, summaryCache, summarySingleFlight, indexesVersion);
+            if (update == null || workCancelled.getAsBoolean()) {
+                return null;
             }
 
             SwingUtilities.invokeLater(() -> {
@@ -240,7 +254,11 @@ public class OpenTypeController implements IndexesChangeListener {
                 openTypeView.hideWaitCursor();
                 openTypeView.updateList(update.cells, update.totalCount, update.hasMore);
             });
+            return null;
         });
+        if (currentFuture.isRejected()) {
+            openTypeView.hideWaitCursor();
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -258,6 +276,17 @@ public class OpenTypeController implements IndexesChangeListener {
      * 后台线程调用：排序并只为前 MAX_LINE_COUNT 个类型解析图标/显示名，返回轻量展示模型。
      */
     public static Update buildUpdate(API api, Map<String, Collection<Container.Entry>> result, BooleanSupplier cancelled) {
+        return buildUpdate(api, result, cancelled, null, null, -1L);
+    }
+
+    /**
+     * 后台线程调用：排序并只为前 MAX_LINE_COUNT 个类型解析轻量摘要。
+     * summaryCache/singleFlight 可为 null（静态基线/单测路径）；生产路径传入控制器缓存。
+     */
+    public static Update buildUpdate(API api, Map<String, Collection<Container.Entry>> result, BooleanSupplier cancelled,
+                                     BoundedCache<String, TypeSummary> summaryCache,
+                                     SingleFlightCache<String, TypeSummary> singleFlight,
+                                     long containerVersion) {
         ArrayList<String> typeNames = new ArrayList<>(result.keySet());
         typeNames.sort(OpenTypeView.TYPE_COMPARATOR);
         int totalCount = typeNames.size();
@@ -274,12 +303,12 @@ public class OpenTypeController implements IndexesChangeListener {
 
             if (entries != null && !entries.isEmpty()) {
                 try {
-                    Container.Entry firstEntry = entries.iterator().next();
-                    TypeFactory typeFactory = api.getTypeFactory(firstEntry);
-                    Type type = (typeFactory == null) ? null : typeFactory.make(api, firstEntry, typeName);
+                    final Container.Entry firstEntry = entries.iterator().next();
+                    TypeSummary summary = loadTypeSummary(api, firstEntry, typeName, cancelled,
+                            summaryCache, singleFlight, containerVersion);
 
-                    if (type != null) {
-                        bean = new OpenTypeListCellBean(type.getDisplayTypeName(), type.getDisplayPackageName(), type.getIcon(), entries, typeName);
+                    if (summary != null) {
+                        bean = new OpenTypeListCellBean(summary.getDisplayTypeName(), summary.getDisplayPackageName(), summary.getIcon(), entries, typeName);
                     }
                 } catch (Exception e) {
                     assert ExceptionUtil.printStackTrace(e);
@@ -297,6 +326,33 @@ public class OpenTypeController implements IndexesChangeListener {
         }
 
         return new Update(cells, totalCount, totalCount > OpenTypeView.MAX_LINE_COUNT);
+    }
+
+    protected static TypeSummary loadTypeSummary(API api, Container.Entry entry, String typeName,
+                                                 BooleanSupplier cancelled,
+                                                 BoundedCache<String, TypeSummary> summaryCache,
+                                                 SingleFlightCache<String, TypeSummary> singleFlight,
+                                                 long containerVersion) {
+        if (cancelled.getAsBoolean()) {
+            return null;
+        }
+        if (summaryCache == null || singleFlight == null) {
+            TypeFactory typeFactory = api.getTypeFactory(entry);
+            return (typeFactory == null) ? null : typeFactory.summarize(api, entry, typeName);
+        }
+        String key = buildSummaryCacheKey(containerVersion, entry, typeName);
+        return singleFlight.getOrLoad(summaryCache, key, k -> {
+            if (cancelled.getAsBoolean()) {
+                return null;
+            }
+            TypeFactory typeFactory = api.getTypeFactory(entry);
+            return (typeFactory == null) ? null : typeFactory.summarize(api, entry, typeName);
+        });
+    }
+
+    /** 摘要缓存 key：容器/索引版本 + 条目 URI + 类型名，版本变化后旧缓存不可见。 */
+    public static String buildSummaryCacheKey(long containerVersion, Container.Entry entry, String typeName) {
+        return containerVersion + "***" + entry.getUri() + "***" + typeName;
     }
 
     public static class Update {
@@ -456,6 +512,7 @@ public class OpenTypeController implements IndexesChangeListener {
             long version = Indexes.collectionVersion(this.collectionOfFutureIndexes);
             if (version != indexesVersion) {
                 cache.clear();
+                summaryCache.clear();
                 indexesVersion = version;
             }
             // And refresh

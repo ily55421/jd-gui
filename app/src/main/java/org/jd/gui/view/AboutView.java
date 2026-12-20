@@ -9,6 +9,7 @@ package org.jd.gui.view;
 
 import org.jd.gui.util.exception.ExceptionUtil;
 import org.jd.gui.util.swing.SwingUtil;
+import org.jd.gui.util.swing.UiTokens;
 
 import javax.swing.*;
 import java.awt.*;
@@ -32,7 +33,7 @@ public class AboutView {
             aboutDialog.setResizable(false);
 
             JPanel panel = new JPanel();
-            panel.setBorder(BorderFactory.createEmptyBorder(15, 15, 15, 15));
+            panel.setBorder(UiTokens.dialogBorder());
             panel.setLayout(new BorderLayout());
             aboutDialog.add(panel);
 
@@ -40,19 +41,19 @@ public class AboutView {
             panel.add(vbox, BorderLayout.NORTH);
             JPanel subpanel = new JPanel();
             vbox.add(subpanel);
-            subpanel.setBorder(BorderFactory.createLineBorder(Color.BLACK));
-            subpanel.setBackground(Color.WHITE);
+            subpanel.setBorder(BorderFactory.createLineBorder(UiTokens.borderColor()));
+            subpanel.setBackground(UiTokens.cardBackground());
             subpanel.setLayout(new BorderLayout());
             JLabel logo = new JLabel(new ImageIcon(SwingUtil.getImage("/org/jd/gui/images/jd_icon_64.png")));
-            logo.setBorder(BorderFactory.createEmptyBorder(15, 15, 15, 15));
+            logo.setBorder(BorderFactory.createEmptyBorder(UiTokens.SPACE_LG, UiTokens.SPACE_LG, UiTokens.SPACE_LG, UiTokens.SPACE_LG));
             subpanel.add(logo, BorderLayout.WEST);
             Box subvbox = Box.createVerticalBox();
-            subvbox.setBorder(BorderFactory.createEmptyBorder(15,0,15,15));
+            subvbox.setBorder(BorderFactory.createEmptyBorder(UiTokens.SPACE_LG, 0, UiTokens.SPACE_LG, UiTokens.SPACE_LG));
             subpanel.add(subvbox, BorderLayout.EAST);
             Box hbox = Box.createHorizontalBox();
             subvbox.add(hbox);
             JLabel mainLabel = new JLabel("Java Decompiler");
-            mainLabel.setFont(UIManager.getFont("Label.font").deriveFont(Font.BOLD, 14));
+            mainLabel.setFont(UiTokens.uiFont().deriveFont(Font.BOLD, UiTokens.uiFont().getSize() + 2f));
             hbox.add(mainLabel);
             hbox.add(Box.createHorizontalGlue());
             hbox = Box.createHorizontalBox();
@@ -61,7 +62,7 @@ public class AboutView {
             hbox.add(subsubpanel);
             subsubpanel.setLayout(new GridLayout(2,2));
             subsubpanel.setOpaque(false);
-            subsubpanel.setBorder(BorderFactory.createEmptyBorder(5,10,5,5));
+            subsubpanel.setBorder(BorderFactory.createEmptyBorder(UiTokens.SPACE_XS, UiTokens.SPACE_SM, UiTokens.SPACE_XS, UiTokens.SPACE_XS));
 
             String jdGuiVersion = "SNAPSHOT";
             String jdCoreVersion = "SNAPSHOT";
@@ -101,7 +102,7 @@ public class AboutView {
             hbox.add(Box.createHorizontalGlue());
             subvbox.add(hbox);
 
-            vbox.add(Box.createVerticalStrut(10));
+            vbox.add(Box.createVerticalStrut(UiTokens.SPACE_SM));
 
             hbox = Box.createHorizontalBox();
             panel.add(hbox, BorderLayout.SOUTH);

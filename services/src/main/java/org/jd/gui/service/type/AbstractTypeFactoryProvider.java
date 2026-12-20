@@ -420,11 +420,13 @@ public abstract class AbstractTypeFactoryProvider implements TypeFactory {
     protected static final ImageIcon[] FIELD_ICONS = mergeIcons(FINAL_STATIC_FIELD_ICONS, ABSTRACT_OVERLAY_ICON, 0, 100);
     protected static final ImageIcon[] METHOD_ICONS = mergeIcons(FINAL_STATIC_METHOD_ICONS, ABSTRACT_OVERLAY_ICON, 0, 100);
 
-    // 线程安全的 LRU 缓存（容量上限）
+    // 线程安全的 LRU 缓存（容量上限 + per-key single-flight）
     protected static class Cache<K, V> {
         public static final int CACHE_MAX_ENTRIES = 100;
 
         protected final BoundedCache<K, V> cache;
+        protected final org.jd.gui.util.concurrent.SingleFlightCache<K, V> singleFlight =
+                new org.jd.gui.util.concurrent.SingleFlightCache<>();
 
         public Cache() {
             this(CACHE_MAX_ENTRIES);
@@ -444,6 +446,17 @@ public abstract class AbstractTypeFactoryProvider implements TypeFactory {
 
         public boolean containsKey(K key) {
             return cache.containsKey(key);
+        }
+
+        /**
+         * 单次查询 + 同 key 并发未命中只计算一次；加载器在缓存锁之外执行。
+         */
+        public V computeIfAbsent(K key, java.util.function.Function<K, V> loader) {
+            V cached = cache.get(key);
+            if (cached != null) {
+                return cached;
+            }
+            return singleFlight.getOrLoad(cache, key, loader);
         }
 
         public void clear() {

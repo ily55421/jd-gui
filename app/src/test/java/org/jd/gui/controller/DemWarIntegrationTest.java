@@ -13,6 +13,7 @@ import org.jd.gui.view.OpenTypeHierarchyView;
 import org.jd.gui.view.component.ClassFilePage;
 import org.jd.gui.view.component.JavaFilePage;
 import org.jd.gui.view.component.TypePageData;
+import org.jd.gui.util.container.ContainerEntryUtil;
 import org.junit.Assume;
 import org.junit.Test;
 
@@ -282,7 +283,7 @@ public class DemWarIntegrationTest {
         collectClassEntries(container.getRoot(), hierarchyCandidates, 5, 0);
         assertFalse(hierarchyCandidates.isEmpty());
         Container.Entry hierarchyEntry = hierarchyCandidates.get(0);
-        String entryTypeName = hierarchyEntry.getPath().substring(0, hierarchyEntry.getPath().length() - 6);
+        String entryTypeName = ContainerEntryUtil.getInternalName(hierarchyEntry);
         long h0 = System.currentTimeMillis();
         OpenTypeHierarchyView.HierarchyModel hierarchyModel = OpenTypeHierarchyView.buildHierarchy(
                 api, Collections.singletonList(CompletableFuture.completedFuture(indexes)),
@@ -335,13 +336,21 @@ public class DemWarIntegrationTest {
         collectClassEntries(container.getRoot(), latencySamples, 80, 0);
         final CountDownLatch jobs = new CountDownLatch(latencySamples.size());
         for (final Container.Entry entry : latencySamples) {
-            TaskManager.getInstance().cpuExecutor().execute(() -> {
+            // 有界队列背压：队列满时等待已有任务完成，不中断也不丢弃采样任务
+            for (;;) {
                 try {
-                    ClassFilePage.decompileToData(entry, api.getPreferences());
-                } finally {
-                    jobs.countDown();
+                    TaskManager.getInstance().cpuExecutor().execute(() -> {
+                        try {
+                            ClassFilePage.decompileToData(entry, api.getPreferences());
+                        } finally {
+                            jobs.countDown();
+                        }
+                    });
+                    break;
+                } catch (java.util.concurrent.RejectedExecutionException busy) {
+                    Thread.sleep(5L);
                 }
-            });
+            }
         }
         List<Long> edtLatenciesMs = new ArrayList<>();
         long deadline = System.currentTimeMillis() + 60000L;

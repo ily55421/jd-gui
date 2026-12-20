@@ -12,6 +12,7 @@ import org.jd.gui.api.feature.ContainerEntryGettable;
 import org.jd.gui.api.feature.PreferencesChangeListener;
 import org.jd.gui.api.feature.UriGettable;
 import org.jd.gui.service.platform.PlatformService;
+import org.jd.gui.util.swing.UiTokens;
 
 import javax.swing.*;
 import javax.swing.event.ChangeEvent;
@@ -80,32 +81,49 @@ public class TabbedPanel<T extends JComponent & UriGettable> extends JPanel impl
 	}
 
     public void addPage(String title, Icon icon, String tip, T page) {
-        // Add a new tab
-        JLabel tabCloseButton = new JLabel(CLOSE_ICON);
+        // 可聚焦关闭按钮：支持键盘 Tab 聚焦与 Space/Enter 关闭，并提供 accessible name
+        JButton tabCloseButton = new JButton(CLOSE_ICON);
+        tabCloseButton.setFocusable(true);
+        tabCloseButton.setBorderPainted(true);
+        tabCloseButton.setContentAreaFilled(false);
+        tabCloseButton.setOpaque(false);
+        tabCloseButton.setFocusPainted(false);
+        tabCloseButton.setMargin(new Insets(0, 0, 0, 0));
+        tabCloseButton.getAccessibleContext().setAccessibleName("Close " + title + " tab");
+        tabCloseButton.getAccessibleContext().setAccessibleDescription("Close this panel");
         tabCloseButton.setToolTipText("Close this panel");
-        tabCloseButton.addMouseListener(new MouseListener() {
-            @Override public void mousePressed(MouseEvent e) {}
-            @Override public void mouseReleased(MouseEvent e) {}
-            @Override public void mouseEntered(MouseEvent e) { ((JLabel)e.getSource()).setIcon(CLOSE_ACTIVE_ICON); }
-            @Override public void mouseExited(MouseEvent e) { ((JLabel)e.getSource()).setIcon(CLOSE_ICON); }
-            @Override public void mouseClicked(MouseEvent e) { removeComponent(page); }
+        final javax.swing.border.Border normalBorder = BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(new Color(0, 0, 0, 0), 1),
+                BorderFactory.createEmptyBorder(2, 2, 2, 2));
+        final javax.swing.border.Border focusBorder = BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(UiTokens.focusRing(), 1),
+                BorderFactory.createEmptyBorder(2, 2, 2, 2));
+        tabCloseButton.setBorder(normalBorder);
+        tabCloseButton.addFocusListener(new FocusAdapter() {
+            @Override public void focusGained(FocusEvent e) { tabCloseButton.setBorder(focusBorder); }
+            @Override public void focusLost(FocusEvent e) { tabCloseButton.setBorder(normalBorder); }
         });
+        tabCloseButton.addMouseListener(new MouseAdapter() {
+            @Override public void mouseEntered(MouseEvent e) { tabCloseButton.setIcon(CLOSE_ACTIVE_ICON); }
+            @Override public void mouseExited(MouseEvent e) { tabCloseButton.setIcon(CLOSE_ICON); }
+        });
+        tabCloseButton.addActionListener(e -> removeComponent(page));
 
-		JPanel tab = new JPanel(new BorderLayout());
+        JPanel tab = new JPanel(new BorderLayout());
         tab.setBorder(BorderFactory.createEmptyBorder(2, 0, 3, 0));
-		tab.setOpaque(false);
+        tab.setOpaque(false);
         tab.setToolTipText(tip);
         tab.add(new JLabel(title, icon, JLabel.LEADING), BorderLayout.CENTER);
-		tab.add(tabCloseButton, BorderLayout.EAST);
+        tab.add(tabCloseButton, BorderLayout.EAST);
         ToolTipManager.sharedInstance().unregisterComponent(tab);
 
-		int index = tabbedPane.getTabCount();
-		tabbedPane.addTab(title, page);
+        int index = tabbedPane.getTabCount();
+        tabbedPane.addTab(title, page);
         tabbedPane.setTabComponentAt(index, tab);
         setSelectedIndex(index);
 
         cardLayout.show(this, "tabs");
-	}
+    }
 
     protected void setSelectedIndex(int index) {
         if (index != -1) {

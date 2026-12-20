@@ -28,9 +28,14 @@ import org.jd.gui.service.type.TypeFactoryService;
 import org.jd.gui.service.uriloader.UriLoaderService;
 import org.jd.gui.spi.*;
 import org.jd.gui.util.exception.ExceptionUtil;
+import org.jd.gui.util.concurrent.TaskGroup;
+import org.jd.gui.util.concurrent.TaskHandle;
+import org.jd.gui.util.concurrent.TaskManager;
+import org.jd.gui.util.concurrent.TaskType;
 import org.jd.gui.util.net.UriUtil;
 import org.jd.gui.util.swing.SwingUtil;
 import org.jd.gui.view.MainView;
+import org.jd.gui.view.component.LoadingPage;
 
 import javax.swing.*;
 import javax.swing.filechooser.FileNameExtensionFilter;
@@ -41,13 +46,28 @@ import java.awt.datatransfer.Transferable;
 import java.awt.event.ComponentAdapter;
 import java.awt.event.ComponentEvent;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileStore;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributes;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.UserPrincipal;
 import java.util.*;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
@@ -70,8 +90,12 @@ public class MainController implements API {
 
     protected History history = new History();
     protected JComponent currentPage = null;
-    protected ScheduledExecutorService executor = org.jd.gui.util.concurrent.TaskManager.getInstance().searchExecutor();
+    protected final TaskManager taskManager = TaskManager.getInstance();
+    protected final TaskGroup appTaskGroup = taskManager.scope("main-window");
+    protected ScheduledExecutorService executor = taskManager.searchExecutor();
     protected ArrayList<IndexesChangeListener> containerChangeListeners = new ArrayList<>();
+    /** 异步打开流程的占位页记录：按完整 URI 归档，避免同名文件互相替换占位页。 */
+    protected final Map<String, PendingOpen> pendingLoadingPages = new ConcurrentHashMap<>();
 
     @SuppressWarnings("unchecked")
     public MainController(Configuration configuration) {
@@ -248,17 +272,223 @@ public class MainController implements API {
     protected void save(final File selectedFile) {
         final ContentSavable page = (ContentSavable)currentPage;
         mainView.setStatus("Saving " + selectedFile.getName() + "...", false);
-        org.jd.gui.util.concurrent.TaskManager.getInstance().ioExecutor().execute(() -> {
-            try (OutputStream os = new FileOutputStream(selectedFile)) {
-                page.save(this, os);
+        // 保存任务绑定到来源容器的任务作用域：关闭容器时由 disposeScope 等待保存结束（或先取消未开始的任务），
+        // 容器不会在读取过程中被释放；写入先落到同目录临时文件再原子替换，失败不会截断已有目标文件。
+        TaskHandle<Void> handle = taskManager.submit(scopeGroupFor(currentPage), "save:" + System.nanoTime(), TaskType.SAVE, ctx -> {
+            if (ctx.isCancellationRequested()) {
+                return null;
+            }
+            try {
+                saveContentToFile(MainController.this, page, selectedFile);
                 String message = "Saved " + selectedFile.getAbsolutePath();
                 SwingUtilities.invokeLater(() -> mainView.setStatus(message, false));
             } catch (Throwable e) {
-                assert ExceptionUtil.printStackTrace(e);
-                String message = "Save failed: " + e.getMessage();
-                SwingUtilities.invokeLater(() -> mainView.setStatus(message, true));
+                if (!ctx.isCancellationRequested()) {
+                    assert ExceptionUtil.printStackTrace(e);
+                    String message = "Save failed: " + e.getMessage();
+                    SwingUtilities.invokeLater(() -> mainView.setStatus(message, true));
+                }
             }
+            return null;
         });
+        if (handle.isRejected()) {
+            mainView.setStatus("Save queue busy; please retry.", true);
+        }
+    }
+
+    /**
+     * 把页面内容写入安全临时文件后替换目标文件（保存入口，使用默认的访问控制复制实现）。
+     */
+    protected static void saveContentToFile(API api, ContentSavable page, File selectedFile) throws IOException {
+        saveContentToFile(api, page, selectedFile, MainController::copyAccessControl);
+    }
+
+    /**
+     * 保存页面内容，保证内容生成失败不会破坏已有目标文件，且不会改变目标的访问范围：
+     * <ol>
+     *   <li>先解析符号链接：旧实现的 FileOutputStream 会跟随链接写入最终文件，保存必须落在链接指向的目标上，链接本身保持不变；</li>
+     *   <li>同目录临时文件创建时即限定为仅属主可读写（POSIX）；覆盖已有文件时在写入内容前先复制并校验目标的访问控制，
+     *       复制或校验失败（{@link AccessControlCopier} 抛出异常）会在写入内容前中止保存；</li>
+     *   <li>支持 ACL 的文件系统（Windows NTFS 等）与新建文件用原子改名替换；
+     *       POSIX 文件系统缺少扩展 ACL 的 Java 接口，覆盖已有文件时改为把内容原位写入同一 inode，
+     *       从而完整保留目标的扩展 ACL、属主/属组/权限位与硬链接（写入失败时用备份恢复原内容）。</li>
+     * </ol>
+     */
+    protected static void saveContentToFile(API api, ContentSavable page, File selectedFile, AccessControlCopier copier) throws IOException {
+        Path target = resolveSaveTarget(selectedFile.toPath());
+        if (Files.isDirectory(target)) {
+            throw new IOException("Cannot save to directory: " + target);
+        }
+        Path parent = target.getParent();
+        if (parent == null) {
+            throw new IOException("Cannot save to " + target);
+        }
+        boolean targetExists = Files.exists(target);
+        FileStore store = Files.getFileStore(parent);
+        boolean posixSupported = store.supportsFileAttributeView(PosixFileAttributeView.class);
+        boolean aclSupported = store.supportsFileAttributeView(AclFileAttributeView.class);
+        // POSIX 扩展 ACL 无法通过 Java API 读取/复制：覆盖已有文件时改写同一 inode，避免替换 inode 丢失 ACL
+        boolean replaceInPlace = targetExists && posixSupported && !aclSupported;
+
+        Path temp = null;
+        Path backup = null;
+        try {
+            // 覆盖已有文件时临时文件从创建起仅属主可读写，内容不会以目录继承权限暴露；新建文件沿用默认权限
+            temp = createSiblingFile(target, "saving", targetExists && posixSupported);
+            if (targetExists && !replaceInPlace) {
+                // 写入内容前先复制并校验目标访问控制：失败会抛出异常中止保存，此时临时文件为空、目标未被改动
+                copier.copy(target, temp);
+            }
+            try (OutputStream os = Files.newOutputStream(temp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                page.save(api, os);
+            }
+            if (replaceInPlace) {
+                // 备份原内容后原位写入同一 inode：保留扩展 ACL、属主/属组/权限位与硬链接
+                backup = createSiblingFile(target, "backup", true);
+                Files.copy(target, backup, StandardCopyOption.REPLACE_EXISTING);
+                try {
+                    copyInPlace(temp, target);
+                } catch (IOException e) {
+                    // 原位写入中途失败：尽力用备份恢复原内容后再抛出原始异常
+                    try {
+                        copyInPlace(backup, target);
+                    } catch (IOException restoreError) {
+                        e.addSuppressed(restoreError);
+                    }
+                    throw e;
+                }
+            } else {
+                // 原子替换生成新的文件实体（访问控制已在写入内容前复制并校验）
+                replaceFile(temp, target);
+                temp = null;
+            }
+        } finally {
+            deleteQuietly(temp);
+            deleteQuietly(backup);
+        }
+    }
+
+    /** 符号链接解析的最大层数（与常见系统的 SYMLOOP_MAX 一致），用于检测循环链接。 */
+    protected static final int MAX_SYMLINK_DEPTH = 40;
+
+    /**
+     * 解析保存路径上的符号链接链：旧实现的 FileOutputStream 会跟随链接写入最终文件，
+     * 保存必须作用于链接指向的目标，链接本身保持不变（悬空链接在其指向处创建新文件）。
+     */
+    protected static Path resolveSaveTarget(Path path) throws IOException {
+        Path current = path.toAbsolutePath().normalize();
+        for (int depth = 0; (depth < MAX_SYMLINK_DEPTH) && Files.isSymbolicLink(current); depth++) {
+            Path link = Files.readSymbolicLink(current);
+            Path parent = current.getParent();
+            current = ((parent == null) ? link : parent.resolve(link)).normalize();
+        }
+        if (Files.isSymbolicLink(current)) {
+            throw new IOException("Too many levels of symbolic links: " + path);
+        }
+        return current;
+    }
+
+    /**
+     * 在目标同目录创建隐藏临时文件；ownerOnly 为 true 时在创建时即限定仅属主可读写（POSIX），
+     * 避免内容写入期间被其他用户读取。
+     */
+    protected static Path createSiblingFile(Path target, String suffix, boolean ownerOnly) throws IOException {
+        Path dir = target.getParent();
+        String name = target.getFileName().toString();
+        for (int attempt = 0; attempt < 64; attempt++) {
+            Path file = dir.resolve("." + name + "." + Long.toHexString(System.nanoTime()) + "-" + attempt + "." + suffix);
+            try {
+                if (ownerOnly) {
+                    return Files.createFile(file, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+                }
+                return Files.createFile(file);
+            } catch (FileAlreadyExistsException e) {
+                // 随机名冲突，换名重试
+            }
+        }
+        throw new IOException("Cannot create temporary file for " + target);
+    }
+
+    protected static void deleteQuietly(Path file) {
+        if (file == null) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException ignore) {
+            // 忽略临时文件清理失败
+        }
+    }
+
+    /**
+     * 把已有目标文件的访问控制完整复制到临时文件并读回校验：
+     * POSIX 复制权限位、属组、属主；支持 ACL 的文件系统（Windows NTFS 等）复制 DACL 与属主。
+     * 任何一步复制或校验失败都抛出 IOException，由调用方在写入内容前中止保存，不再静默继续替换。
+     */
+    protected static void copyAccessControl(Path target, Path temp) throws IOException {
+        PosixFileAttributeView sourcePosix = Files.getFileAttributeView(target, PosixFileAttributeView.class);
+        PosixFileAttributeView tempPosix = Files.getFileAttributeView(temp, PosixFileAttributeView.class);
+        if ((sourcePosix != null) && (tempPosix != null)) {
+            PosixFileAttributes source = sourcePosix.readAttributes();
+            tempPosix.setPermissions(source.permissions());
+            tempPosix.setGroup(source.group());
+            if (!source.owner().equals(tempPosix.getOwner())) {
+                tempPosix.setOwner(source.owner());
+            }
+            PosixFileAttributes copied = tempPosix.readAttributes();
+            if (!copied.permissions().equals(source.permissions())
+                    || !copied.group().equals(source.group())
+                    || !copied.owner().equals(source.owner())) {
+                throw new IOException("Cannot preserve POSIX permissions of " + target);
+            }
+        }
+        AclFileAttributeView sourceAcl = Files.getFileAttributeView(target, AclFileAttributeView.class);
+        AclFileAttributeView tempAcl = Files.getFileAttributeView(temp, AclFileAttributeView.class);
+        if ((sourceAcl != null) && (tempAcl != null)) {
+            List<AclEntry> acl = sourceAcl.getAcl();
+            tempAcl.setAcl(acl);
+            UserPrincipal owner = sourceAcl.getOwner();
+            if (!owner.equals(tempAcl.getOwner())) {
+                tempAcl.setOwner(owner);
+            }
+            if (!tempAcl.getAcl().equals(acl) || !tempAcl.getOwner().equals(owner)) {
+                throw new IOException("Cannot preserve ACL of " + target);
+            }
+        }
+    }
+
+    /**
+     * 把 source 的内容原位写入 target：保留 target 的 inode 及其扩展 ACL、属主/属组/权限位与硬链接。
+     * 仅在 POSIX 文件系统覆盖已有文件时使用（Java 无扩展 ACL 复制接口）。
+     */
+    protected static void copyInPlace(Path source, Path target) throws IOException {
+        try (FileChannel in = FileChannel.open(source, StandardOpenOption.READ);
+             FileChannel out = FileChannel.open(target, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            ByteBuffer buffer = ByteBuffer.allocate(64 * 1024);
+            while (in.read(buffer) != -1) {
+                buffer.flip();
+                while (buffer.hasRemaining()) {
+                    out.write(buffer);
+                }
+                buffer.clear();
+            }
+            out.force(true);
+        }
+    }
+
+    /** 用同目录临时文件原子替换目标文件；文件系统不支持原子移动时退化为普通替换。 */
+    protected static void replaceFile(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    /** 写入内容前复制目标文件访问控制的策略；失败必须抛出异常以中止保存。 */
+    @FunctionalInterface
+    protected interface AccessControlCopier {
+        void copy(Path target, Path temp) throws IOException;
     }
 
     protected void onSaveAllSources() {
@@ -282,10 +512,10 @@ public class MainController implements API {
                         String message = "The file '" + selectedFile.getAbsolutePath() + "' already isContainsIn.\n Do you want to replace the existing file?";
 
                         if (JOptionPane.showConfirmDialog(mainFrame, message, title, JOptionPane.YES_NO_OPTION) == JOptionPane.YES_OPTION) {
-                            saveAllSourcesController.show(org.jd.gui.util.concurrent.TaskManager.getInstance().exportExecutor(), sourcesSavable, selectedFile);
+                            saveAllSourcesController.show(scopeGroupFor(currentPanel), sourcesSavable, selectedFile);
                         }
                     } else {
-                        saveAllSourcesController.show(org.jd.gui.util.concurrent.TaskManager.getInstance().exportExecutor(), sourcesSavable, selectedFile);
+                        saveAllSourcesController.show(scopeGroupFor(currentPanel), sourcesSavable, selectedFile);
                     }
                 }
             }
@@ -333,7 +563,7 @@ public class MainController implements API {
                     }
 
                     configuration.setRecentSaveDirectory(chooser.getCurrentDirectory());
-                    exportJavaProjectController.show(org.jd.gui.util.concurrent.TaskManager.getInstance().exportExecutor(), container, selectedFile);
+                    exportJavaProjectController.show(scopeGroupFor(currentPanel), container, selectedFile);
                 }
             }
         }
@@ -376,7 +606,15 @@ public class MainController implements API {
 
     protected void onFindCriteriaChanged() {
         if (currentPage instanceof ContentSearchable) {
-            mainView.setFindBackgroundColor(((ContentSearchable)currentPage).highlightText(mainView.getFindText(), mainView.getFindCaseSensitive()));
+            String text = mainView.getFindText();
+            boolean caseSensitive = mainView.getFindCaseSensitive();
+            boolean found = ((ContentSearchable)currentPage).highlightText(text, caseSensitive);
+            mainView.setFindBackgroundColor(found);
+            if ((text == null) || (text.length() <= 1)) {
+                mainView.setFindStatus("", false);
+            } else {
+                mainView.setFindStatus(found ? "Match highlighted" : "No results", !found);
+            }
         }
     }
 
@@ -658,6 +896,7 @@ public class MainController implements API {
         if (searchInConstantPoolsController != null) {
             searchInConstantPoolsController.dispose();
         }
+        appTaskGroup.cancelAll();
     }
 
     // --- API --- //
@@ -670,7 +909,17 @@ public class MainController implements API {
             if (success == false) {
                 UriLoader uriLoader = getUriLoader(uri);
                 if (uriLoader != null) {
-                    success = uriLoader.load(this, uri);
+                    if (isTopLevelLocalFile(uri)) {
+                        File file = new File(uri.getPath());
+                        FileLoader fileLoader = getFileLoader(file);
+                        if (fileLoader != null) {
+                            success = openFileAsync(file, fileLoader, uri);
+                        } else {
+                            success = uriLoader.load(this, uri);
+                        }
+                    } else {
+                        success = uriLoader.load(this, uri);
+                    }
                 }
             }
 
@@ -682,6 +931,153 @@ public class MainController implements API {
         }
 
         return false;
+    }
+
+    protected static boolean isTopLevelLocalFile(URI uri) {
+        if ((uri == null) || !"file".equalsIgnoreCase(uri.getScheme()) || (uri.getPath() == null)) {
+            return false;
+        }
+        String path = uri.getPath();
+        return !path.contains("!") && new File(path).isFile();
+    }
+
+    /**
+     * 文件加载后台化：EDT 先挂载轻量 LoadingPage，后台线程执行容器创建/根 children 读取，
+     * EDT 只负责创建/挂载真实 Swing 面板；失败时原地切换为可重试错误状态。
+     * <p>占位页按完整 URI 归档；关闭占位页会取消对应的后台任务，迟到的加载结果不会再打开标签页。</p>
+     */
+    protected boolean openFileAsync(final File file, final FileLoader fileLoader, final URI uri) {
+        final String title = file.getName();
+        final PendingOpen[] holder = new PendingOpen[1];
+        final LoadingPage page = new LoadingPage(uri, title,
+                () -> {
+                    // 重试：取消（已结束的）原任务并移除占位页后重新打开
+                    closePendingOpen(holder[0]);
+                    openFileAsync(file, fileLoader, uri);
+                },
+                () -> closePendingOpen(holder[0])) {
+            @Override
+            public void dispose() {
+                if (disposed) {
+                    return;
+                }
+                super.dispose();
+                PendingOpen pending = holder[0];
+                if ((pending != null) && !pending.consumed.get()) {
+                    // 通过标签页关闭按钮移除占位页时同样取消后台打开任务
+                    closePendingOpen(pending);
+                }
+            }
+        };
+        final PendingOpen pending = new PendingOpen(pendingKey(uri), page);
+        holder[0] = pending;
+        pendingLoadingPages.put(pending.key, pending);
+        mainView.addMainPanel(title, null, "Location: " + file.getPath(), page);
+        mainView.setStatus("Opening " + title + "...", false);
+
+        TaskHandle<Void> handle = taskManager.submit(appTaskGroup, "open:" + System.nanoTime(), TaskType.FILE_OPEN, ctx -> {
+            if (pending.cancelled.get() || ctx.isCancellationRequested()) {
+                return null;
+            }
+            boolean ok = false;
+            String errorMessage = null;
+            try {
+                ok = fileLoader.load(MainController.this, file);
+                if (!ok) {
+                    errorMessage = "Unsupported or unreadable file: " + file.getPath();
+                }
+            } catch (Throwable t) {
+                assert ExceptionUtil.printStackTrace(t);
+                errorMessage = (t.getMessage() == null) ? t.toString() : t.getMessage();
+            }
+            final boolean success = ok;
+            final String message = errorMessage;
+            if (!pending.cancelled.get() && !ctx.isCancellationRequested()) {
+                SwingUtilities.invokeLater(() -> {
+                    if (success) {
+                        mainView.setStatus("Opened " + file.getAbsolutePath(), false);
+                    } else if (!pending.cancelled.get()) {
+                        page.showError(message);
+                        mainView.setStatus("Failed to open " + title + ": " + message, true);
+                    }
+                });
+            }
+            return null;
+        });
+        pending.handle = handle;
+        // 任务结束（成功/失败/取消/被拒绝）后移除记录，避免遗留占用
+        handle.whenComplete(() -> pendingLoadingPages.remove(pending.key, pending));
+        if (handle.isRejected()) {
+            page.showError("Task queue busy; please retry.");
+            mainView.setStatus("Failed to open " + title + ": task queue busy", true);
+        }
+        return true;
+    }
+
+    protected static String pendingKey(URI uri) {
+        return (uri == null) ? null : uri.toString();
+    }
+
+    /** 释放已创建但不会被挂载的面板（占位页已被关闭的迟到加载结果）。 */
+    protected static void disposePanel(JComponent component) {
+        if (component instanceof Disposable) {
+            try {
+                ((Disposable)component).dispose();
+            } catch (Exception e) {
+                assert ExceptionUtil.printStackTrace(e);
+            }
+        }
+    }
+
+    /**
+     * 标记占位页已关闭并取消对应的后台打开任务：记录保留到任务结束，
+     * 期间的迟到加载结果由 {@link #addPanel} 丢弃。
+     */
+    protected void closePendingOpen(PendingOpen pending) {
+        if (pending == null) {
+            return;
+        }
+        pending.cancelled.set(true);
+        TaskHandle<Void> handle = pending.handle;
+        if (handle != null) {
+            handle.cancel(false);
+        }
+        if (pending.closed.compareAndSet(false, true)) {
+            mainView.removeMainPanel(pending.page);
+        }
+    }
+
+    /**
+     * 来源面板所属的任务作用域：容器面板/子页面与索引、树加载共享 {@link TaskManager#containerScopeKey(URI)} 作用域，
+     * 关闭容器时由 disposeScope 统一取消并等待作用域内任务（含单文件保存、导出、批量保存）结束。
+     * 不属于任何容器（或作用域已关闭）时退回应用级任务组。
+     */
+    protected TaskGroup scopeGroupFor(JComponent panel) {
+        if (panel instanceof UriGettable) {
+            URI uri = ((UriGettable) panel).getUri();
+            if (uri != null) {
+                TaskGroup group = taskManager.findScope(TaskManager.containerScopeKey(uri));
+                if (group != null) {
+                    return group;
+                }
+            }
+        }
+        return appTaskGroup;
+    }
+
+    /** 一次异步文件打开的占位页与任务句柄。 */
+    protected static final class PendingOpen {
+        protected final String key;
+        protected final LoadingPage page;
+        protected final AtomicBoolean cancelled = new AtomicBoolean(false);
+        protected final AtomicBoolean consumed = new AtomicBoolean(false);
+        protected final AtomicBoolean closed = new AtomicBoolean(false);
+        protected volatile TaskHandle<Void> handle;
+
+        protected PendingOpen(String key, LoadingPage page) {
+            this.key = key;
+            this.page = page;
+        }
     }
 
     @Override
@@ -717,11 +1113,39 @@ public class MainController implements API {
     @Override
     @SuppressWarnings("unchecked")
     public <T extends JComponent & UriGettable> void addPanel(String title, Icon icon, String tip, T component) {
-        mainView.addMainPanel(title, icon, tip, component);
-
+        String key = pendingKey(component.getUri());
+        PendingOpen pending = (key == null) ? null : pendingLoadingPages.get(key);
+        if (pending != null) {
+            if (pending.cancelled.get()) {
+                // 占位页已被关闭：丢弃迟到的加载结果并释放已创建的容器
+                disposePanel(component);
+                return;
+            }
+            pending.consumed.set(true);
+            mainView.replaceMainPanel(pending.page, title, icon, tip, component);
+        } else {
+            mainView.addMainPanel(title, icon, tip, component);
+        }
+        if (Boolean.TRUE.equals(component.getClientProperty("disposed"))) {
+            // 面板在等待 EDT 期间已被关闭/释放：不再提交索引任务
+            return;
+        }
         if (component instanceof ContentIndexable) {
-            Future<Indexes> futureIndexes = org.jd.gui.util.concurrent.TaskManager.getInstance().indexExecutor().submit(() -> {
+            String scopeId;
+            if ((component instanceof UriGettable) && (((UriGettable) component).getUri() != null)) {
+                scopeId = TaskManager.containerScopeKey(((UriGettable) component).getUri());
+            } else {
+                scopeId = "panel:" + System.identityHashCode(component);
+            }
+            TaskGroup group = taskManager.scope(scopeId);
+            TaskHandle<Indexes> handle = taskManager.submit(group, "index:" + scopeId, TaskType.INDEX, ctx -> {
+                if (ctx.isCancellationRequested()) {
+                    return null;
+                }
                 Indexes indexes = ((ContentIndexable)component).index(this);
+                if (ctx.isCancellationRequested()) {
+                    return indexes;
+                }
 
                 SwingUtil.invokeLater(() -> {
                     if (Boolean.TRUE.equals(component.getClientProperty("disposed"))) {
@@ -740,7 +1164,10 @@ public class MainController implements API {
                 return indexes;
             });
 
-            component.putClientProperty("indexes", futureIndexes);
+            component.putClientProperty("indexes", handle);
+            if (handle.isRejected()) {
+                mainView.setStatus("Indexing queue busy; reopen the container to retry.", true);
+            }
         }
     }
 
@@ -777,8 +1204,11 @@ public class MainController implements API {
                     for (Future<Indexes> futureIndexes : this) {
                         hashCode *= 31;
 
-                        if (futureIndexes.isDone()) {
-                            hashCode += futureIndexes.get().hashCode();
+                        if (futureIndexes.isDone() && !futureIndexes.isCancelled()) {
+                            Indexes indexes = futureIndexes.get();
+                            if (indexes != null) {
+                                hashCode += indexes.hashCode();
+                            }
                         }
                     }
                 } catch (Exception e) {
@@ -806,13 +1236,18 @@ public class MainController implements API {
 
     @Override
     public void loadSource(Container.Entry entry, LoadSourceListener listener) {
-        org.jd.gui.util.concurrent.TaskManager.getInstance().ioExecutor().execute(() -> {
-            String source = sourceLoaderService.loadSource(this, entry);
-
-            if ((source != null) && !source.isEmpty()) {
-                listener.sourceLoaded(source);
-            }
-        });
+        if ((entry != null) && (sourceLoaderService != null)) {
+            taskManager.submit(appTaskGroup, "source:" + entry.getUri(), TaskType.NETWORK, ctx -> {
+                if (ctx.isCancellationRequested()) {
+                    return null;
+                }
+                String source = sourceLoaderService.loadSource(this, entry);
+                if ((source != null) && !source.isEmpty() && !ctx.isCancellationRequested()) {
+                    listener.sourceLoaded(source);
+                }
+                return null;
+            });
+        }
     }
 
     @Override

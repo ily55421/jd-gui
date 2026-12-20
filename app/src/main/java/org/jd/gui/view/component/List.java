@@ -8,6 +8,7 @@
 package org.jd.gui.view.component;
 
 import org.jd.gui.api.model.TreeNodeData;
+import org.jd.gui.util.swing.UiTokens;
 
 import javax.swing.*;
 import javax.swing.tree.DefaultMutableTreeNode;
@@ -15,6 +16,7 @@ import java.awt.*;
 import java.awt.event.KeyEvent;
 
 public class List extends JList {
+    protected Renderer renderer;
 
     @SuppressWarnings("unchecked")
     public List() {
@@ -30,7 +32,16 @@ public class List extends JList {
         inputMap.put(ctrlC, "none");
         inputMap.put(ctrlV, "none");
 
-        setCellRenderer(new Renderer());
+        renderer = new Renderer();
+        setCellRenderer(renderer);
+    }
+
+    @Override
+    public void updateUI() {
+        super.updateUI();
+        if (renderer != null) {
+            renderer.refreshColors();
+        }
     }
 
     protected class Renderer implements ListCellRenderer {
@@ -45,22 +56,20 @@ public class List extends JList {
             label = new JLabel();
             label.setOpaque(true);
 
-            textSelectionColor = UIManager.getColor("List.dropCellForeground");
-            backgroundSelectionColor = UIManager.getColor("List.dropCellBackground");
-            textNonSelectionColor = UIManager.getColor("List.foreground");
-            backgroundNonSelectionColor = UIManager.getColor("List.background");
             Insets margins = UIManager.getInsets("List.contentMargins");
-
-            if (textSelectionColor == null)
-                textSelectionColor = List.this.getSelectionForeground();
-            if (backgroundSelectionColor == null)
-                backgroundSelectionColor = List.this.getSelectionBackground();
-
             if (margins != null) {
                 label.setBorder(BorderFactory.createEmptyBorder(margins.top, margins.left, margins.bottom, margins.right));
             } else {
                 label.setBorder(BorderFactory.createEmptyBorder(0, 2, 1, 2));
             }
+            refreshColors();
+        }
+
+        protected void refreshColors() {
+            textSelectionColor = UiTokens.selectionForeground();
+            backgroundSelectionColor = UiTokens.selectionBackground();
+            textNonSelectionColor = UiTokens.foreground();
+            backgroundNonSelectionColor = UiTokens.cardBackground();
         }
 
         @Override

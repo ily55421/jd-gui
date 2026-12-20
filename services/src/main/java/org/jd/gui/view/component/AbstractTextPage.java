@@ -15,6 +15,8 @@ import org.jd.gui.api.feature.LineNumberNavigable;
 import org.jd.gui.api.feature.PreferencesChangeListener;
 import org.jd.gui.api.feature.UriOpenable;
 import org.jd.gui.util.exception.ExceptionUtil;
+import org.jd.gui.util.io.TextSizePolicy;
+import org.jd.gui.util.swing.UiTokens;
 
 import javax.swing.*;
 import javax.swing.text.BadLocationException;
@@ -24,6 +26,7 @@ import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseWheelListener;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UnsupportedEncodingException;
 import java.net.URI;
 import java.net.URLDecoder;
@@ -37,9 +40,12 @@ public class AbstractTextPage extends JPanel implements LineNumberNavigable, Con
     protected static final ImageIcon COLLAPSED_ICON = new ImageIcon(AbstractTextPage.class.getClassLoader().getResource("org/jd/gui/images/plus.png"));
     protected static final ImageIcon EXPANDED_ICON = new ImageIcon(AbstractTextPage.class.getClassLoader().getResource("org/jd/gui/images/minus.png"));
 
-    protected static final Color DOUBLE_CLICK_HIGHLIGHT_COLOR = new Color(0x66ff66);
-    protected static final Color SEARCH_HIGHLIGHT_COLOR = new Color(0xffff66);
-    protected static final Color SELECT_HIGHLIGHT_COLOR = new Color(0xF49810);
+    protected JPanel bannerPanel;
+    protected JLabel bannerLabel;
+    protected JButton bannerButton;
+    protected volatile Runnable bannerAction;
+    protected volatile TextSizePolicy.Mode textMode = TextSizePolicy.Mode.FULL;
+    protected volatile int fullTextLength = -1;
 
     protected static final RSyntaxTextAreaEditorKit.DecreaseFontSizeAction DECREASE_FONT_SIZE_ACTION = new RSyntaxTextAreaEditorKit.DecreaseFontSizeAction();
     protected static final RSyntaxTextAreaEditorKit.IncreaseFontSizeAction INCREASE_FONT_SIZE_ACTION = new RSyntaxTextAreaEditorKit.IncreaseFontSizeAction();
@@ -65,7 +71,7 @@ public class AbstractTextPage extends JPanel implements LineNumberNavigable, Con
         textArea.addMouseListener(new MouseAdapter() {
             public void mouseClicked(MouseEvent e) {
                 if (e.getClickCount() == 2) {
-                    textArea.setMarkAllHighlightColor(DOUBLE_CLICK_HIGHLIGHT_COLOR);
+                    textArea.setMarkAllHighlightColor(UiTokens.editorMatchedTextBackground());
                     SearchEngine.markAll(textArea, newSearchContext(textArea.getSelectedText(), true, true, true, false));
                 }
             }
@@ -79,12 +85,15 @@ public class AbstractTextPage extends JPanel implements LineNumberNavigable, Con
         inputMap.put(ctrlC, "none");
         inputMap.put(ctrlV, "none");
 
-        try {
-            Theme theme = Theme.load(getClass().getClassLoader().getResourceAsStream("rsyntaxtextarea/themes/eclipse.xml"));
-            theme.apply(textArea);
+        try (InputStream themeStream = getClass().getClassLoader().getResourceAsStream(UiTokens.editorThemeResource())) {
+            if (themeStream != null) {
+                Theme theme = Theme.load(themeStream);
+                theme.apply(textArea);
+            }
         } catch (IOException e) {
             assert ExceptionUtil.printStackTrace(e);
         }
+        applyEditorColors();
 
         scrollPane = new RTextScrollPane(textArea);
         scrollPane.setFoldIndicatorEnabled(true);
@@ -138,6 +147,8 @@ public class AbstractTextPage extends JPanel implements LineNumberNavigable, Con
         gutter.setFoldIcons(COLLAPSED_ICON, EXPANDED_ICON);
         gutter.setFoldIndicatorForeground(gutter.getBorderColor());
 
+        createBanner();
+        add(bannerPanel, BorderLayout.NORTH);
         add(scrollPane, BorderLayout.CENTER);
         add(new RoundMarkErrorStrip(textArea), BorderLayout.LINE_END);
     }
@@ -151,11 +162,129 @@ public class AbstractTextPage extends JPanel implements LineNumberNavigable, Con
     }
 
     public void setText(String text) {
+        int length = (text == null) ? 0 : text.length();
+        setText(text, TextSizePolicy.modeForTextLength(length));
+    }
+
+    public void setText(String text, TextSizePolicy.Mode mode) {
         this.cachedText = (text == null) ? "" : text;
-        // 超大文本默认关闭代码折叠，降低高亮/解析开销
-        textArea.setCodeFoldingEnabled(this.cachedText.length() <= LARGE_TEXT_THRESHOLD);
+        this.textMode = (mode == null) ? TextSizePolicy.Mode.FULL : mode;
+        this.fullTextLength = this.cachedText.length();
+        // 大文本关闭代码折叠，降低高亮/解析开销
+        textArea.setCodeFoldingEnabled(TextSizePolicy.isFoldingAllowed(this.textMode));
         textArea.setText(this.cachedText);
         textArea.setCaretPosition(0);
+    }
+
+    public TextSizePolicy.Mode getTextMode() {
+        return textMode;
+    }
+
+    public int getFullTextLength() {
+        return fullTextLength;
+    }
+
+    protected boolean isMarkAllAllowed() {
+        return TextSizePolicy.isMarkAllAllowed(textMode);
+    }
+
+    protected void createBanner() {
+        bannerPanel = new JPanel(new BorderLayout(UiTokens.SPACE_SM, 0));
+        bannerPanel.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createMatteBorder(0, 0, 1, 0, UiTokens.borderColor()),
+                BorderFactory.createEmptyBorder(UiTokens.SPACE_XS, UiTokens.SPACE_SM,
+                        UiTokens.SPACE_XS, UiTokens.SPACE_SM)));
+        bannerPanel.setBackground(UiTokens.cardBackground());
+        bannerLabel = new JLabel();
+        bannerLabel.setForeground(UiTokens.warningForeground());
+        bannerPanel.add(bannerLabel, BorderLayout.CENTER);
+        bannerButton = new JButton();
+        bannerButton.setFocusable(true);
+        bannerButton.setVisible(false);
+        bannerButton.addActionListener(e -> {
+            Runnable action = bannerAction;
+            if (action != null) {
+                action.run();
+            }
+        });
+        bannerPanel.add(bannerButton, BorderLayout.EAST);
+        bannerPanel.setVisible(false);
+    }
+
+    protected void showBanner(String message, String actionText, Runnable action) {
+        runOnEdt(() -> {
+            if (textPageDisposed || bannerPanel == null) {
+                return;
+            }
+            bannerLabel.setText((message == null) ? "" : message);
+            bannerLabel.setForeground(UiTokens.warningForeground());
+            bannerAction = action;
+            bannerButton.setText((actionText == null) ? "" : actionText);
+            bannerButton.setVisible((actionText != null) && (action != null));
+            bannerButton.setEnabled(action != null);
+            bannerPanel.setVisible(true);
+            bannerPanel.revalidate();
+            revalidate();
+            repaint();
+        });
+    }
+
+    protected void hideBanner() {
+        runOnEdt(() -> {
+            if (bannerPanel != null) {
+                bannerPanel.setVisible(false);
+                revalidate();
+                repaint();
+            }
+        });
+    }
+
+    private static void runOnEdt(Runnable runnable) {
+        if (SwingUtilities.isEventDispatchThread()) {
+            runnable.run();
+        } else {
+            SwingUtilities.invokeLater(runnable);
+        }
+    }
+
+    @Override
+    public void updateUI() {
+        super.updateUI();
+        if (textArea != null) {
+            applyEditorColors();
+        }
+        if (bannerPanel != null) {
+            bannerPanel.setBackground(UiTokens.cardBackground());
+            bannerPanel.setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createMatteBorder(0, 0, 1, 0, UiTokens.borderColor()),
+                    BorderFactory.createEmptyBorder(UiTokens.SPACE_XS, UiTokens.SPACE_SM,
+                            UiTokens.SPACE_XS, UiTokens.SPACE_SM)));
+            bannerLabel.setForeground(UiTokens.warningForeground());
+        }
+    }
+
+    protected void applyEditorColors() {
+        if (textArea == null) {
+            return;
+        }
+        Color bg = UiTokens.editorBackground();
+        Color fg = UiTokens.editorForeground();
+        textArea.setBackground(bg);
+        textArea.setForeground(fg);
+        textArea.setCaretColor(fg);
+        textArea.setSelectionColor(UiTokens.selectionBackground());
+        textArea.setSelectedTextColor(UiTokens.selectionForeground());
+        textArea.setCurrentLineHighlightColor(UiTokens.blend(fg, bg, 0.92f));
+        textArea.setMarkAllHighlightColor(UiTokens.editorMatchedTextBackground());
+        textArea.setMarkOccurrencesColor(UiTokens.editorMatchedTextBackground());
+        if (scrollPane != null) {
+            Gutter gutter = scrollPane.getGutter();
+            gutter.setBackground(bg);
+            gutter.setForeground(UiTokens.mutedForeground());
+            gutter.setLineNumberColor(UiTokens.mutedForeground());
+            gutter.setBorderColor(UiTokens.borderColor());
+            gutter.setFoldIndicatorForeground(UiTokens.mutedForeground());
+        }
     }
 
     public String getSyntaxStyle() { return SyntaxConstants.SYNTAX_STYLE_NONE; }
@@ -262,12 +391,12 @@ public class AbstractTextPage extends JPanel implements LineNumberNavigable, Con
     // --- ContentSearchable --- //
     public boolean highlightText(String text, boolean caseSensitive) {
         if (text.length() > 1) {
-            textArea.setMarkAllHighlightColor(SEARCH_HIGHLIGHT_COLOR);
+            textArea.setMarkAllHighlightColor(UiTokens.editorMatchedTextBackground());
             textArea.setCaretPosition(textArea.getSelectionStart());
 
             SearchContext context = newSearchContext(text, caseSensitive, false, true, false);
-            if (getText().length() > LARGE_TEXT_THRESHOLD) {
-                // 超大文本实时输入时只高亮当前匹配，避免全量 markAll 卡顿
+            if (!isMarkAllAllowed()) {
+                // 大文本实时输入/导航只高亮当前匹配，避免全量 markAll 卡顿
                 context.setMarkAll(false);
             }
             SearchResult result = SearchEngine.find(textArea, context);
@@ -285,7 +414,7 @@ public class AbstractTextPage extends JPanel implements LineNumberNavigable, Con
 
     public void findNext(String text, boolean caseSensitive) {
         if (text.length() > 1) {
-            textArea.setMarkAllHighlightColor(SEARCH_HIGHLIGHT_COLOR);
+            textArea.setMarkAllHighlightColor(UiTokens.editorMatchedTextBackground());
 
             SearchContext context = newSearchContext(text, caseSensitive, false, true, false);
             SearchResult result = SearchEngine.find(textArea, context);
@@ -299,7 +428,7 @@ public class AbstractTextPage extends JPanel implements LineNumberNavigable, Con
 
     public void findPrevious(String text, boolean caseSensitive) {
         if (text.length() > 1) {
-            textArea.setMarkAllHighlightColor(SEARCH_HIGHLIGHT_COLOR);
+            textArea.setMarkAllHighlightColor(UiTokens.editorMatchedTextBackground());
 
             SearchContext context = newSearchContext(text, caseSensitive, false, false, false);
             SearchResult result = SearchEngine.find(textArea, context);
@@ -313,7 +442,7 @@ public class AbstractTextPage extends JPanel implements LineNumberNavigable, Con
 
     protected SearchContext newSearchContext(String searchFor, boolean matchCase, boolean wholeWord, boolean searchForward, boolean regexp) {
         SearchContext context = new SearchContext(searchFor, matchCase);
-        context.setMarkAll(true);
+        context.setMarkAll(isMarkAllAllowed());
         context.setWholeWord(wholeWord);
         context.setSearchForward(searchForward);
         context.setRegularExpression(regexp);
@@ -352,7 +481,7 @@ public class AbstractTextPage extends JPanel implements LineNumberNavigable, Con
                 String highlightFlags = parameters.get("highlightFlags");
 
                 if ((highlightFlags.indexOf('s') != -1) && parameters.containsKey("highlightPattern")) {
-                    textArea.setMarkAllHighlightColor(SELECT_HIGHLIGHT_COLOR);
+                    textArea.setMarkAllHighlightColor(UiTokens.editorLinkHighlightBackground());
                     textArea.setCaretPosition(0);
 
                     // Highlight all

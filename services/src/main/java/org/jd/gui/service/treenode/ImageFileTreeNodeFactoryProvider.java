@@ -11,6 +11,9 @@ import org.jd.gui.api.API;
 import org.jd.gui.api.feature.*;
 import org.jd.gui.api.model.Container;
 import org.jd.gui.util.concurrent.TaskManager;
+import org.jd.gui.util.concurrent.TaskGroup;
+import org.jd.gui.util.concurrent.TaskHandle;
+import org.jd.gui.util.concurrent.TaskType;
 import org.jd.gui.util.exception.ExceptionUtil;
 import org.jd.gui.view.data.TreeNodeBean;
 
@@ -58,23 +61,30 @@ public class ImageFileTreeNodeFactoryProvider extends FileTreeNodeFactoryProvide
     protected static class ImagePage extends JPanel implements UriGettable, Disposable {
         protected Container.Entry entry;
         protected volatile boolean disposed = false;
-        protected volatile Future<?> loadFuture;
+        protected volatile TaskHandle<Void> loadFuture;
+        protected final TaskGroup taskGroup;
+        protected final String taskKey;
         protected JLabel label;
 
         public ImagePage(final Container.Entry entry) {
             super(new BorderLayout());
             this.entry = entry;
 
+            this.taskGroup = TaskManager.getInstance().scope(TaskManager.containerScopeKey(entry));
+            this.taskKey = String.valueOf(entry.getUri()) + "#image";
             label = new JLabel("Loading image...", SwingConstants.CENTER);
             JScrollPane scrollPane = new JScrollPane(label);
             scrollPane.getHorizontalScrollBar().setUnitIncrement(16);
             scrollPane.getVerticalScrollBar().setUnitIncrement(16);
             add(scrollPane, BorderLayout.CENTER);
 
-            loadFuture = TaskManager.getInstance().cpuExecutor().submit(() -> {
+            TaskHandle<Void> handle = TaskManager.getInstance().submit(taskGroup, taskKey, TaskType.IMAGE_LOAD, ctx -> {
+                if (ctx.isCancellationRequested()) {
+                    return null;
+                }
                 ImageIcon icon = loadScaledImage(entry);
-                if (Thread.currentThread().isInterrupted()) {
-                    return;
+                if (ctx.isCancellationRequested() || Thread.currentThread().isInterrupted()) {
+                    return null;
                 }
                 SwingUtilities.invokeLater(() -> {
                     if (disposed) {
@@ -89,7 +99,12 @@ public class ImageFileTreeNodeFactoryProvider extends FileTreeNodeFactoryProvide
                     revalidate();
                     repaint();
                 });
+                return null;
             });
+            loadFuture = handle;
+            if (handle.isRejected()) {
+                label.setText("Task queue busy; reopen this image to retry.");
+            }
         }
 
         /**
@@ -134,10 +149,10 @@ public class ImageFileTreeNodeFactoryProvider extends FileTreeNodeFactoryProvide
         @Override
         public void dispose() {
             disposed = true;
-            Future<?> future = loadFuture;
+            TaskHandle<Void> future = loadFuture;
             loadFuture = null;
             if (future != null) {
-            future.cancel(false);
+                future.cancel(false);
             }
         }
 

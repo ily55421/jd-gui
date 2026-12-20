@@ -18,6 +18,7 @@ import org.jd.gui.util.function.TriConsumer;
 import org.jd.gui.util.swing.SwingUtil;
 import org.jd.gui.util.swing.UiTokens;
 import org.jd.gui.view.component.Tree;
+import org.jd.gui.view.component.panel.AsyncTreeLoader;
 import org.jd.gui.view.renderer.TreeNodeRenderer;
 
 import javax.swing.*;
@@ -49,7 +50,8 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
     protected API api;
     protected Set<URI> accepted = new HashSet<>();
     protected Set<URI> expanded = new HashSet<>();
-
+    protected AsyncTreeLoader asyncTreeLoader;
+    protected long treeGeneration = 0L;
     protected JDialog searchInConstantPoolsDialog;
     protected JTextField searchInConstantPoolsEnterTextField;
     protected JLabel searchInConstantPoolsLabel;
@@ -70,6 +72,8 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
             BiConsumer<String, Integer> changedPatternCallback,
             TriConsumer<URI, String, Integer> selectedTypeCallback) {
         this.api = api;
+        this.asyncTreeLoader = new AsyncTreeLoader(api,
+                org.jd.gui.util.concurrent.TaskManager.getInstance().scope("constant-pool-search-view"));
         // Build GUI
         SwingUtil.invokeLater(() -> {
             searchInConstantPoolsDialog = new JDialog(mainFrame, "Search", false);
@@ -222,15 +226,7 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
                 @Override public void treeExpanded(TreeExpansionEvent e) {
                     DefaultTreeModel model = (DefaultTreeModel)searchInConstantPoolsTree.getModel();
                     T node = (T)e.getPath().getLastPathComponent();
-                    // Expand node and find the first leaf
-                    while (true) {
-                        populate(model, node);
-                        if (node.getChildCount() == 0) {
-                            break;
-                        }
-                        node = (T)node.getChildAt(0);
-                    }
-                    searchInConstantPoolsTree.setSelectionPath(new TreePath(node.getPath()));
+                    expandPathAsync(node, model, treeGeneration);
                 }
                 @Override public void treeCollapsed(TreeExpansionEvent e) {}
             });
@@ -303,34 +299,40 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
         });
     }
 
+    /**
+     * 逐层异步展开到首个叶子并选中；不在 EDT 递归 populate 整棵结果树。
+     */
     @SuppressWarnings("unchecked")
-    protected void populate(DefaultTreeModel model, T node) {
-        // Populate node
-        populate(node);
-        // Populate children
-        int i = node.getChildCount();
-        while (i-- > 0) {
-            T child = (T)node.getChildAt(i);
-            if ((child instanceof TreeNodeExpandable) && !expanded.contains(child.getUri())) {
-                populate(child);
-            }
+    protected void expandPathAsync(final T node, final DefaultTreeModel model, final long generation) {
+        if ((generation != treeGeneration) || (asyncTreeLoader == null) || asyncTreeLoader.isDisposed()) {
+            return;
         }
-        // Refresh
-        model.reload(node);
+        if (node instanceof TreeNodeExpandable) {
+            if (asyncTreeLoader.getState(node) != AsyncTreeLoader.State.LOADED) {
+                asyncTreeLoader.loadOrRetry(node, model, () -> {
+                    if (generation != treeGeneration) {
+                        return;
+                    }
+                    filterAccepted(model, node);
+                    expandPathAsync(node, model, generation);
+                });
+                return;
+            }
+            filterAccepted(model, node);
+        }
+        if (node.getChildCount() == 0) {
+            searchInConstantPoolsTree.setSelectionPath(new TreePath(node.getPath()));
+            return;
+        }
+        expandPathAsync((T) node.getChildAt(0), model, generation);
     }
 
     @SuppressWarnings("unchecked")
-    protected void populate(T node) {
-        if ((node instanceof TreeNodeExpandable) && !expanded.contains(node.getUri())) {
-            // Populate
-            ((TreeNodeExpandable)node).populateTreeNode(api);
-            expanded.add(node.getUri());
-            // Filter
-            int i = node.getChildCount();
-            while (i-- > 0) {
-                if (!accepted.contains(((T)node.getChildAt(i)).getUri())) {
-                    node.remove(i);
-                }
+    protected void filterAccepted(DefaultTreeModel model, T node) {
+        for (int i = node.getChildCount() - 1; i >= 0; i--) {
+            T child = (T) node.getChildAt(i);
+            if ((child instanceof UriGettable) && !accepted.contains(((UriGettable) child).getUri())) {
+                model.removeNodeFromParent(child);
             }
         }
     }
@@ -396,6 +398,12 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
 
             // Reset tree nodes
             root.removeAllChildren();
+            final long generation = ++treeGeneration;
+            if (asyncTreeLoader != null) {
+                asyncTreeLoader.dispose();
+            }
+            asyncTreeLoader = new AsyncTreeLoader(api,
+                    org.jd.gui.util.concurrent.TaskManager.getInstance().scope("constant-pool-search-view"));
 
             accepted.clear();
             expanded.clear();
@@ -408,25 +416,21 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
                 for (DelegatingFilterContainer container : list) {
                     // Init uri set
                     accepted.addAll(container.getUris());
-                    // Populate tree
+                    // Populate tree（根节点轻量创建，子路径后台逐层加载）
                     Container.Entry parentEntry = container.getRoot().getParent();
                     TreeNodeFactory treeNodeFactory = api.getTreeNodeFactory(parentEntry);
 
                     if (treeNodeFactory != null) {
-                        root.add(treeNodeFactory.make(api, parentEntry));
+                        DefaultMutableTreeNode node = treeNodeFactory.make(api, parentEntry);
+                        if (node != null) {
+                            root.add(node);
+                        }
                     }
                 }
 
-                // Expand node and find the first leaf
-                T node = root;
-                while (true) {
-                    populate(model, node);
-                    if (node.getChildCount() == 0) {
-                        break;
-                    }
-                    node = (T)node.getChildAt(0);
-                }
-                searchInConstantPoolsTree.setSelectionPath(new TreePath(node.getPath()));
+                model.reload();
+                // 异步展开并选中第一个匹配叶节点
+                expandPathAsync(root, model, generation);
             } else {
                 model.reload();
             }
@@ -443,6 +447,13 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
                     searchInConstantPoolsLabel.setText(matchingTypeCount + " matching entries:");
             }
         });
+    }
+
+    public void dispose() {
+        treeGeneration++;
+        if (asyncTreeLoader != null) {
+            asyncTreeLoader.dispose();
+        }
     }
 
     protected static class ContainerComparator implements Comparator<Container> {

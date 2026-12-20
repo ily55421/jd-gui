@@ -13,20 +13,24 @@ import org.jd.gui.util.swing.SwingUtil;
 
 import javax.swing.*;
 import java.awt.*;
+import org.jd.gui.util.swing.UiTokens;
 import java.awt.event.ActionEvent;
 import java.awt.event.KeyEvent;
 import java.util.*;
 
 public class PreferencesView implements PreferencesPanel.PreferencesPanelChangeListener {
+    protected static final String DIALOG_WIDTH_KEY = "UiPreferences.preferencesDialogWidth";
+    protected static final String DIALOG_HEIGHT_KEY = "UiPreferences.preferencesDialogHeight";
+    protected static final int ADAPTIVE_MIN_WIDTH = UiTokens.DIALOG_MIN_WIDTH;
+    protected static final int ADAPTIVE_DEFAULT_WIDTH = UiTokens.DIALOG_DEFAULT_WIDTH + 40;
+    protected static final int ADAPTIVE_MAX_WIDTH = UiTokens.DIALOG_DEFAULT_WIDTH + 120;
+
     protected Map<String, String> preferences;
     protected Collection<PreferencesPanel> panels;
     protected HashMap<PreferencesPanel, Boolean> valids = new HashMap<>();
-
     protected JDialog preferencesDialog;
     protected JButton preferencesOkButton = new JButton();
-
     protected Runnable okCallback;
-
     public PreferencesView(Configuration configuration, JFrame mainFrame, Collection<PreferencesPanel> panels) {
         this.preferences = configuration.getPreferences();
         this.panels = panels;
@@ -93,7 +97,8 @@ public class PreferencesView implements PreferencesPanel.PreferencesPanelChangeL
             }
 
             JScrollPane preferencesScrollPane = new JScrollPane(preferencesPanels);
-            preferencesScrollPane.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+            // 长标签/高 DPI 缩放时允许横向滚动查看，避免被裁切
+            preferencesScrollPane.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED);
             preferencesScrollPane.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 0));
             panel.add(preferencesScrollPane, BorderLayout.CENTER);
 
@@ -129,26 +134,48 @@ public class PreferencesView implements PreferencesPanel.PreferencesPanelChangeL
             rootPane.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT).put(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), "PreferencesDescription.cancel");
             rootPane.getActionMap().put("PreferencesDescription.cancel", preferencesCancelActionListener);
 
-            // Size of the screen
-            Dimension screenSize = Toolkit.getDefaultToolkit().getScreenSize();
-            // Height of the task bar
-            Insets scnMax = Toolkit.getDefaultToolkit().getScreenInsets(preferencesDialog.getGraphicsConfiguration());
-            // screen height in pixels without taskbar
-            int taskBarHeight = scnMax.bottom + scnMax.top;
-            int maxHeight = screenSize.height - taskBarHeight;
-            int preferredHeight = preferencesPanels.getPreferredSize().height + 2;
+            // 自适应宽度：不再固定 400px（高 DPI/长标签时避免拥挤与横向裁切）
+            Rectangle available = org.jd.gui.util.swing.WindowGeometry.getAvailableBoundsFor(mainFrame);
+            int maxWidth = Math.max(360, Math.min(ADAPTIVE_MAX_WIDTH, available.width - 40));
+            int adaptiveWidth = Math.max(ADAPTIVE_MIN_WIDTH, Math.min(ADAPTIVE_MAX_WIDTH, Math.max(ADAPTIVE_DEFAULT_WIDTH, available.width - 120)));
+            adaptiveWidth = Math.max(360, Math.min(adaptiveWidth, maxWidth));
+            int maxHeight = Math.max(200, available.height - 60);
+            int preferredHeight = Math.min(preferencesPanels.getPreferredSize().height + 2, maxHeight);
 
-            if (preferredHeight > maxHeight) {
-                preferredHeight = maxHeight;
-            }
+            int savedWidth = parsePreference(preferences.get(DIALOG_WIDTH_KEY), adaptiveWidth);
+            int savedHeight = parsePreference(preferences.get(DIALOG_HEIGHT_KEY), preferredHeight);
+            int width = Math.max(Math.min(ADAPTIVE_MIN_WIDTH, maxWidth), Math.min(savedWidth, maxWidth));
+            int height = Math.max(Math.min(200, maxHeight), Math.min(savedHeight, maxHeight));
 
-            preferencesScrollPane.setPreferredSize(new Dimension(400, preferredHeight));
-            preferencesDialog.setMinimumSize(new Dimension(300, 200));
+            preferencesScrollPane.setPreferredSize(new Dimension(width, Math.max(120, height - 80)));
+            preferencesDialog.setMinimumSize(new Dimension(
+                    Math.min(ADAPTIVE_MIN_WIDTH, maxWidth),
+                    Math.min(200, maxHeight)));
+            preferencesDialog.setResizable(true);
+            preferencesDialog.addComponentListener(new java.awt.event.ComponentAdapter() {
+                @Override public void componentHidden(java.awt.event.ComponentEvent e) {
+                    if (preferencesDialog.getWidth() > 0 && preferencesDialog.getHeight() > 0) {
+                        preferences.put(DIALOG_WIDTH_KEY, String.valueOf(preferencesDialog.getWidth()));
+                        preferences.put(DIALOG_HEIGHT_KEY, String.valueOf(preferencesDialog.getHeight()));
+                    }
+                }
+            });
 
             // Prepare to display
             preferencesDialog.pack();
             preferencesDialog.setLocationRelativeTo(mainFrame);
         });
+    }
+
+    protected static int parsePreference(String value, int defaultValue) {
+        if (value == null || value.isEmpty()) {
+            return defaultValue;
+        }
+        try {
+            return Integer.parseInt(value.trim());
+        } catch (NumberFormatException ignore) {
+            return defaultValue;
+        }
     }
 
     public void show(Runnable okCallback) {

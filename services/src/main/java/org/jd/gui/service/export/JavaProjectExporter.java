@@ -19,11 +19,11 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -31,14 +31,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -68,13 +60,15 @@ public class JavaProjectExporter {
         @Override public boolean isCancelled() { return false; }
         @Override public void onTotal(int total) {}
         @Override public void onProgress(int done) {}
+        @Override public void onStage(String stage) {}
     };
 
-    /** 导出进度与取消回调。实现需线程安全（onProgress 可能从工作线程调用）。 */
+    /** 导出进度与取消回调。实现需线程安全（onProgress/onStage 可能从工作线程调用）。 */
     public interface Monitor {
         boolean isCancelled();
         void onTotal(int total);
         void onProgress(int done);
+        default void onStage(String stage) {}
     }
 
     public static class Result {
@@ -86,7 +80,15 @@ public class JavaProjectExporter {
         public int webFileCount;
         public int errorCount;
         public boolean cancelled;
+        public int workerCount;
+        public long planMillis;
+        public long exportMillis;
+        public long cancelWaitMillis;
+        public long peakHeapBytes;
+        /** 前 20 条错误，用于界面摘要展示。 */
         public final List<String> errors = new ArrayList<>();
+        /** 完整错误列表，用于“复制完整日志”。 */
+        public final List<String> allErrors = new ArrayList<>();
     }
 
     protected enum Kind { JAVA, RESOURCE, LIB_JAR, WEB }
@@ -116,16 +118,43 @@ public class JavaProjectExporter {
     protected final boolean unicodeEscape;
     protected final boolean writeMetadata;
     protected final String jdCoreVersion;
+    protected final int workerCount;
 
     public JavaProjectExporter(Map<String, String> preferences) {
+        this(preferences, defaultWorkerCount());
+    }
+
+    public JavaProjectExporter(Map<String, String> preferences, int workerCount) {
         Map<String, String> p = (preferences != null) ? preferences : Collections.emptyMap();
         this.unicodeEscape = getPreferenceValue(p, ESCAPE_UNICODE_CHARACTERS, false);
         this.writeMetadata = getPreferenceValue(p, WRITE_METADATA, true);
         this.jdCoreVersion = p.get(JD_CORE_VERSION);
+        this.workerCount = Math.max(1, Math.min(32, workerCount));
+    }
+
+    /** 默认并行度：min(4, CPU 核数)，可通过 -Djdgui.export.workers=N 或构造器覆盖。 */
+    public static int defaultWorkerCount() {
+        try {
+            String configured = System.getProperty("jdgui.export.workers");
+            if (configured != null) {
+                int value = Integer.parseInt(configured.trim());
+                if (value > 0) {
+                    return Math.max(1, Math.min(32, value));
+                }
+            }
+        } catch (NumberFormatException ignore) {
+            // 非法配置回退默认值
+        }
+        return Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
+    }
+
+    public int getWorkerCount() {
+        return workerCount;
     }
 
     /**
-     * 导出 WAR 容器到目标目录（目标目录作为 Maven 项目根目录）。
+     * 导出 WAR / JAR 容器到目标目录（目标目录作为 Maven 项目根目录）。
+     * 使用固定数量 worker 共享任务游标，不为每个文件创建 Future；取消采用协作式标记，不中断 ZipFS 读取线程。
      */
     public Result export(Container container, Path outputDir, Monitor monitorCallback) throws IOException {
         if (container == null) {
@@ -155,6 +184,8 @@ public class JavaProjectExporter {
             Files.createDirectories(webappRoot);
         }
 
+        long planStart = System.nanoTime();
+        monitor.onStage("Scanning container");
         Plan plan = new Plan();
         plan.packaging = war ? "war" : "jar";
 
@@ -163,125 +194,156 @@ public class JavaProjectExporter {
         } else {
             collectJar(container, plan, javaRoot, resourcesRoot);
         }
+        result.planMillis = (System.nanoTime() - planStart) / 1_000_000L;
 
-        int total = plan.tasks.size() + 1; // 任务 + pom.xml
+        final List<ExportTask> tasks = plan.tasks;
+        final int taskCount = tasks.size();
+        final int total = taskCount + 1; // 任务 + pom.xml
+        final int activeWorkers = Math.min(workerCount, taskCount);
+        result.workerCount = activeWorkers;
         monitor.onTotal(total);
-
-        int workers = Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors()));
-        ExecutorService pool = Executors.newFixedThreadPool(workers, new ThreadFactory() {
-            protected final AtomicInteger counter = new AtomicInteger(1);
-            @Override public Thread newThread(Runnable runnable) {
-                Thread thread = new Thread(runnable, "jd-gui-project-export-" + counter.getAndIncrement());
-                thread.setDaemon(true);
-                return thread;
-            }
-        });
 
         final List<String> taskErrors = Collections.synchronizedList(new ArrayList<>());
         final int step = Math.max(1, total / 200);
         final AtomicInteger done = new AtomicInteger();
-        List<Future<?>> futures = new ArrayList<>(plan.tasks.size());
+        final AtomicInteger cursor = new AtomicInteger();
+        final java.util.concurrent.atomic.AtomicLong peakHeap = new java.util.concurrent.atomic.AtomicLong(currentHeapUsed());
         boolean cancelled = false;
+        boolean interrupted = false;
+        long cancelWaitStart = 0L;
+        long exportStart = System.nanoTime();
 
-        try {
-            for (final ExportTask task : plan.tasks) {
-                futures.add(pool.submit(() -> {
-                    if (monitor.isCancelled()) {
-                        return;
-                    }
-                    try {
-                        runTask(task);
-                        synchronized (result) {
-                            switch (task.kind) {
-                                case JAVA: result.javaFileCount++; break;
-                                case RESOURCE: result.resourceFileCount++; break;
-                                case LIB_JAR: result.copiedJarCount++; break;
-                                case WEB: result.webFileCount++; break;
-                            }
-                        }
-                    } catch (Throwable t) {
-                        taskErrors.add(task.entry.getPath() + ": " + t);
-                    }
-                    int n = done.incrementAndGet();
-                    if ((n % step == 0) || (n == total) || (n == plan.tasks.size())) {
-                        monitor.onProgress(n);
-                    }
-                }));
-            }
+        Thread[] workers = new Thread[activeWorkers];
+        monitor.onStage((taskCount == 0) ? "Preparing pom.xml" : "Exporting files");
+        for (int i = 0; i < activeWorkers; i++) {
+            final int workerIndex = i + 1;
+            Thread thread = new Thread(
+                    () -> runWorkerLoop(tasks, cursor, done, step, total, result, taskErrors, monitor, peakHeap),
+                    "jd-gui-project-export-" + workerIndex);
+            thread.setDaemon(true);
+            workers[i] = thread;
+        }
+        for (Thread worker : workers) {
+            worker.start();
+        }
 
-            for (Future<?> future : futures) {
-                while (true) {
-                    if (monitor.isCancelled()) {
+        // 等待 worker 自然到达检查点：不调用 Future.cancel(true) / shutdownNow()，避免中断共享 ZipFS 读取
+        for (Thread worker : workers) {
+            while (worker.isAlive()) {
+                if (!cancelled && monitor.isCancelled()) {
+                    cancelled = true;
+                    cancelWaitStart = System.nanoTime();
+                }
+                try {
+                    worker.join(200L);
+                } catch (InterruptedException ie) {
+                    interrupted = true;
+                    if (!cancelled) {
                         cancelled = true;
-                        break;
+                        cancelWaitStart = System.nanoTime();
                     }
-                    try {
-                        future.get(200, TimeUnit.MILLISECONDS);
-                        break;
-                    } catch (TimeoutException te) {
-                        // 继续等待，同时周期性检查取消标记
-                    } catch (CancellationException ce) {
-                        break;
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        cancelled = true;
-                        break;
-                    } catch (ExecutionException ee) {
-                        taskErrors.add(String.valueOf(ee.getCause()));
-                        break;
-                    }
+                    // 继续等待当前文件自然结束，不向 worker 传播中断
                 }
-                if (cancelled) {
-                    break;
-                }
-            }
-        } finally {
-            if (cancelled) {
-                for (Future<?> future : futures) {
-                    future.cancel(true);
-                }
-                pool.shutdownNow();
-            } else {
-                pool.shutdown();
-            }
-            try {
-                if (!pool.awaitTermination(30, TimeUnit.SECONDS)) {
-                    pool.shutdownNow();
-                }
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                pool.shutdownNow();
             }
         }
+        if (!cancelled && monitor.isCancelled()) {
+            cancelled = true;
+            cancelWaitStart = System.nanoTime();
+        }
+        if (cancelWaitStart > 0L) {
+            result.cancelWaitMillis = Math.max(0L, (System.nanoTime() - cancelWaitStart) / 1_000_000L);
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        result.exportMillis = (System.nanoTime() - exportStart) / 1_000_000L;
+        result.peakHeapBytes = Math.max(peakHeap.get(), currentHeapUsed());
 
         result.errorCount = taskErrors.size();
         synchronized (taskErrors) {
+            result.allErrors.addAll(taskErrors);
             for (int i = 0; (i < taskErrors.size()) && (i < 20); i++) {
                 result.errors.add(taskErrors.get(i));
             }
         }
 
-        if (monitor.isCancelled()) {
-            cancelled = true;
+        if (cancelled || monitor.isCancelled()) {
+            result.cancelled = true;
+            return result;
         }
-        result.cancelled = cancelled;
 
-        if (!cancelled) {
-            String pom = buildPom(result.projectName, plan.dependencyJars, plan.javaRelease, plan.packaging);
-            Path pomPath = outputDir.resolve("pom.xml");
-            Files.write(pomPath, pom.getBytes(StandardCharsets.UTF_8));
-            monitor.onProgress(total);
-        }
+        monitor.onStage("Writing pom.xml");
+        String pom = buildPom(result.projectName, plan.dependencyJars, plan.javaRelease, plan.packaging);
+        Path pomPath = outputDir.resolve("pom.xml");
+        Files.write(pomPath, pom.getBytes(StandardCharsets.UTF_8));
+        monitor.onProgress(total);
 
         return result;
     }
 
-    protected void runTask(ExportTask task) throws Exception {
-        if (task.kind == Kind.JAVA) {
-            decompileClass(task);
-        } else {
-            copyFile(task.entry, task.target);
+    /** 固定 worker 共享任务游标的工作循环。 */
+    protected void runWorkerLoop(
+            List<ExportTask> tasks, AtomicInteger cursor, AtomicInteger done, int step, int total,
+            Result result, List<String> taskErrors, Monitor monitor,
+            java.util.concurrent.atomic.AtomicLong peakHeap) {
+        while (true) {
+            if (monitor.isCancelled()) {
+                return;
+            }
+            int index = cursor.getAndIncrement();
+            if (index >= tasks.size()) {
+                return;
+            }
+            ExportTask task = tasks.get(index);
+            if (monitor.isCancelled()) {
+                return;
+            }
+            try {
+                boolean completed = runTask(task, monitor);
+                if (completed) {
+                    synchronized (result) {
+                        switch (task.kind) {
+                            case JAVA: result.javaFileCount++; break;
+                            case RESOURCE: result.resourceFileCount++; break;
+                            case LIB_JAR: result.copiedJarCount++; break;
+                            case WEB: result.webFileCount++; break;
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                if (monitor.isCancelled()) {
+                    return;
+                }
+                taskErrors.add(task.entry.getPath() + ": " + t);
+            }
+            int n = done.incrementAndGet();
+            if ((n & 63) == 0) {
+                peakHeap.accumulateAndGet(currentHeapUsed(), Math::max);
+            }
+            if ((n % step == 0) || (n == total) || (n == tasks.size())) {
+                monitor.onProgress(n);
+            }
         }
+    }
+
+    protected static long currentHeapUsed() {
+        Runtime runtime = Runtime.getRuntime();
+        return runtime.totalMemory() - runtime.freeMemory();
+    }
+
+    protected void runTask(ExportTask task) throws Exception {
+        runTask(task, NOOP_MONITOR);
+    }
+
+    /** @return true 表示任务完整完成；false 表示因协作式取消中途停止（不计数、不写半成品结果）。 */
+    protected boolean runTask(ExportTask task, Monitor monitor) throws Exception {
+        if (monitor.isCancelled()) {
+            return false;
+        }
+        if (task.kind == Kind.JAVA) {
+            return decompileClass(task, monitor);
+        }
+        return copyFile(task.entry, task.target, monitor);
     }
 
     // --- 收集（阶段 1） --- //
@@ -448,6 +510,13 @@ public class JavaProjectExporter {
     // --- 执行（阶段 2） --- //
 
     protected void decompileClass(ExportTask task) throws Exception {
+        decompileClass(task, NOOP_MONITOR);
+    }
+
+    protected boolean decompileClass(ExportTask task, Monitor monitor) throws Exception {
+        if (monitor.isCancelled()) {
+            return false;
+        }
         Container.Entry entry = task.entry;
 
         try {
@@ -464,6 +533,11 @@ public class JavaProjectExporter {
             Loader loader = new SiblingLoader(entry, entryInternalName, task.siblings);
 
             new ClassFileToJavaSourceDecompiler().decompile(loader, printer, entryInternalName, configuration);
+
+            // 反编译是 CPU 密集但不可安全中断的阶段；结束后在写文件前检查取消标记
+            if (monitor.isCancelled()) {
+                return false;
+            }
 
             StringBuilder stringBuffer = printer.getStringBuffer();
 
@@ -496,8 +570,15 @@ public class JavaProjectExporter {
                 stringBuffer.append("\n */");
             }
 
+            if (monitor.isCancelled()) {
+                return false;
+            }
             writeSource(task.target, stringBuffer.toString());
+            return true;
         } catch (Throwable t) {
+            if (monitor.isCancelled()) {
+                return false;
+            }
             try {
                 writeSource(task.target, "// INTERNAL ERROR //");
             } catch (IOException ignore) {
@@ -521,16 +602,49 @@ public class JavaProjectExporter {
     }
 
     protected static void copyFile(Container.Entry entry, Path target) throws IOException {
+        copyFile(entry, target, NOOP_MONITOR);
+    }
+
+    /**
+     * 按缓冲区复制文件，每个缓冲区后检查协作式取消标记。
+     * 取消时删除已写入的部分文件并返回 false，不向读取 ZipFS 的线程传播中断。
+     */
+    protected static boolean copyFile(Container.Entry entry, Path target, Monitor monitor) throws IOException {
+        if (monitor.isCancelled()) {
+            return false;
+        }
         Path parent = target.getParent();
         if (parent != null) {
             Files.createDirectories(parent);
         }
+        boolean cancelledDuringCopy = false;
         try (InputStream is = entry.getInputStream()) {
             if (is == null) {
                 throw new IOException("Cannot open input stream: " + entry.getPath());
             }
-            Files.copy(is, target, StandardCopyOption.REPLACE_EXISTING);
+            try (OutputStream os = Files.newOutputStream(target)) {
+                byte[] buffer = new byte[8 * 1024];
+                int length;
+                while ((length = is.read(buffer)) >= 0) {
+                    if (length > 0) {
+                        os.write(buffer, 0, length);
+                    }
+                    if (monitor.isCancelled()) {
+                        cancelledDuringCopy = true;
+                        break;
+                    }
+                }
+            }
         }
+        if (cancelledDuringCopy || monitor.isCancelled()) {
+            try {
+                Files.deleteIfExists(target);
+            } catch (IOException ignore) {
+                // 清理部分文件失败不覆盖取消语义
+            }
+            return false;
+        }
+        return true;
     }
 
     // --- 反编译加载器（按包目录建立索引，避免 ContainerLoader 每次线性扫描同级条目） --- //

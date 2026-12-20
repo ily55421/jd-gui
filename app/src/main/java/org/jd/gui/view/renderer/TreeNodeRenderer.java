@@ -8,6 +8,7 @@
 package org.jd.gui.view.renderer;
 
 import org.jd.gui.api.model.TreeNodeData;
+import org.jd.gui.util.swing.UiTokens;
 
 import javax.swing.*;
 import javax.swing.tree.DefaultMutableTreeNode;
@@ -17,10 +18,10 @@ import java.awt.*;
 public class TreeNodeRenderer implements TreeCellRenderer {
     protected Color textSelectionColor;
     protected Color backgroundSelectionColor;
+    protected Color backgroundSelectionNoFocusColor;
     protected Color textNonSelectionColor;
     protected Color backgroundNonSelectionColor;
     protected Color textDisabledColor;
-    protected Color backgroundDisabledColor;
 
     protected JPanel panel;
     protected JLabel icon, label;
@@ -31,29 +32,44 @@ public class TreeNodeRenderer implements TreeCellRenderer {
         panel.add(label = new JLabel(), BorderLayout.CENTER);
         panel.setOpaque(false);
 
-        textSelectionColor = UIManager.getColor("Tree.selectionForeground");
-        backgroundSelectionColor = UIManager.getColor("Tree.selectionBackground");
-        textNonSelectionColor = UIManager.getColor("Tree.textForeground");
-        backgroundNonSelectionColor = UIManager.getColor("Tree.textBackground");
-        textDisabledColor = UIManager.getColor("Tree.disabledText");
-        backgroundDisabledColor = UIManager.getColor("Tree.disabled");
-        Insets margins = UIManager.getInsets("Tree.rendererMargins");
-
-        icon.setForeground(textNonSelectionColor);
         icon.setOpaque(false);
         icon.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 2));
-
         label.setOpaque(false);
 
+        Insets margins = UIManager.getInsets("Tree.rendererMargins");
         if (margins != null) {
             label.setBorder(BorderFactory.createEmptyBorder(margins.top, margins.left, margins.bottom, margins.right));
         } else {
-            label.setBorder(BorderFactory.createEmptyBorder(0, 4, 0, 4));
+            label.setBorder(BorderFactory.createEmptyBorder(0, UiTokens.SPACE_XS, 0, UiTokens.SPACE_XS));
+        }
+        refreshColors();
+    }
+
+    protected Color lastThemeBackground;
+
+    protected void refreshColors() {
+        lastThemeBackground = UiTokens.background();
+        textSelectionColor = UiTokens.selectionForeground();
+        backgroundSelectionColor = UiTokens.selectionBackground();
+        backgroundSelectionNoFocusColor = UiTokens.blend(backgroundSelectionColor, UiTokens.background(), 0.35f);
+        textNonSelectionColor = UiTokens.foreground();
+        backgroundNonSelectionColor = UiTokens.cardBackground();
+        textDisabledColor = UiTokens.disabledForeground();
+        if (icon != null) {
+            icon.setForeground(textNonSelectionColor);
+        }
+    }
+
+    protected void refreshColorsIfThemeChanged() {
+        Color current = UiTokens.background();
+        if ((lastThemeBackground == null) || !lastThemeBackground.equals(current)) {
+            refreshColors();
         }
     }
 
     @Override
     public Component getTreeCellRendererComponent(JTree tree, Object value, boolean selected, boolean expanded, boolean leaf, int row, boolean hasFocus) {
+        refreshColorsIfThemeChanged();
         Object data = ((DefaultMutableTreeNode)value).getUserObject();
 
         if (data instanceof TreeNodeData) {
@@ -66,14 +82,15 @@ public class TreeNodeRenderer implements TreeCellRenderer {
         }
 
         if (selected) {
+            label.setOpaque(true);
             if (hasFocus) {
                 label.setForeground(textSelectionColor);
                 label.setBackground(backgroundSelectionColor);
             } else {
-                label.setForeground(textDisabledColor);
-                label.setBackground(backgroundDisabledColor);
+                // 真实失焦状态：保留选中背景但降低对比，避免误显示为当前焦点
+                label.setForeground(textNonSelectionColor);
+                label.setBackground(backgroundSelectionNoFocusColor);
             }
-            label.setOpaque(true);
         } else {
             label.setForeground(textNonSelectionColor);
             label.setOpaque(false);

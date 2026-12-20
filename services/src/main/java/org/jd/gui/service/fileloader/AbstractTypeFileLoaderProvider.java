@@ -50,12 +50,12 @@ public abstract class AbstractTypeFileLoaderProvider extends AbstractFileLoaderP
 
             if (mainPanel instanceof UriOpenable) {
                 try {
-                    // Open page
-                    pathSuffix = file.getAbsolutePath().substring(rootFile.getAbsolutePath().length()).replace(File.separator, "/");
+                    // Open page（必须在 EDT 更新树/标签页）
+                    final String suffix = file.getAbsolutePath().substring(rootFile.getAbsolutePath().length()).replace(File.separator, "/");
                     URI rootUri = rootFile.toURI();
-                    URI uri = new URI(rootUri.getScheme(), rootUri.getHost(), rootUri.getPath() + '!' + pathSuffix, null);
-                    ((UriOpenable)mainPanel).openUri(uri);
-                    return true;
+                    final URI uri = new URI(rootUri.getScheme(), rootUri.getHost(), rootUri.getPath() + '!' + suffix, null);
+                    Boolean opened = runOnEdt(() -> ((UriOpenable)mainPanel).openUri(uri));
+                    return Boolean.TRUE.equals(opened);
                 } catch (URISyntaxException e) {
                     assert ExceptionUtil.printStackTrace(e);
                 }

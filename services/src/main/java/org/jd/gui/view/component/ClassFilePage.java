@@ -11,6 +11,8 @@ import org.jd.core.v1.ClassFileToJavaSourceDecompiler;
 import org.jd.gui.api.API;
 import org.jd.gui.api.model.Container;
 import org.jd.gui.util.concurrent.TaskManager;
+import org.jd.gui.util.concurrent.TaskHandle;
+import org.jd.gui.util.concurrent.TaskType;
 import org.jd.gui.util.decompiler.ContainerLoader;
 import org.jd.gui.util.decompiler.LineNumberStringBuilderPrinter;
 import org.jd.gui.util.decompiler.NopPrinter;
@@ -40,7 +42,7 @@ public class ClassFilePage extends TypePage {
 
     protected int maximumLineNumber = -1;
     protected volatile long decompileVersion = 0L;
-    protected volatile Future<?> decompileFuture;
+    protected volatile TaskHandle<Void> decompileFuture;
     protected volatile String lastDecompilePreferenceKey;
 
     static {
@@ -81,7 +83,7 @@ public class ClassFilePage extends TypePage {
         }
         lastDecompilePreferenceKey = preferenceKey;
         final long version = ++decompileVersion;
-        Future<?> previous = decompileFuture;
+        TaskHandle<Void> previous = decompileFuture;
         decompileFuture = null;
         if (previous != null) {
             // 协作式取消：避免中断正在读取共享 ZIP FileSystem 的任务
@@ -93,15 +95,21 @@ public class ClassFilePage extends TypePage {
             return;
         }
 
-        decompileFuture = TaskManager.getInstance().cpuExecutor().submit(() -> {
+        TaskHandle<Void> handle = TaskManager.getInstance().submit(taskGroup, taskScopeKey + "#decompile",
+                TaskType.DECOMPILE, ctx -> {
             TypePageData data = computeDecompilation(targetEntry, prefs);
 
-            if (Thread.currentThread().isInterrupted() || disposed || version != decompileVersion) {
-                return;
+            if (ctx.isCancellationRequested() || disposed || version != decompileVersion) {
+                return null;
             }
 
             SwingUtilities.invokeLater(() -> applyDecompilation(version, data));
+            return null;
         });
+        decompileFuture = handle;
+        if (handle.isRejected()) {
+            setText("// Task queue busy; reopen this class to retry.");
+        }
     }
 
     /**
@@ -311,7 +319,7 @@ public class ClassFilePage extends TypePage {
     @Override
     public void dispose() {
         decompileVersion++;
-        Future<?> future = decompileFuture;
+        TaskHandle<Void> future = decompileFuture;
         decompileFuture = null;
         if (future != null) {
             future.cancel(false);

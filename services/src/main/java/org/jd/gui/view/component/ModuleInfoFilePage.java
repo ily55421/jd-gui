@@ -16,6 +16,7 @@ import org.jd.gui.util.decompiler.ContainerLoader;
 import org.jd.gui.util.decompiler.StringBuilderPrinter;
 import org.jd.gui.util.exception.ExceptionUtil;
 import org.jd.gui.util.index.IndexesUtil;
+import org.jd.gui.util.swing.UiTokens;
 
 import javax.swing.text.Segment;
 import java.awt.*;
@@ -196,7 +197,7 @@ public class ModuleInfoFilePage extends ClassFilePage {
         }
 
         if ((ranges != null) && !ranges.isEmpty()) {
-            textArea.setMarkAllHighlightColor(SELECT_HIGHLIGHT_COLOR);
+            textArea.setMarkAllHighlightColor(UiTokens.editorLinkHighlightBackground());
             Marker.markAll(textArea, ranges);
             ranges.sort(null);
             setCaretPositionAndCenter(ranges.get(0));

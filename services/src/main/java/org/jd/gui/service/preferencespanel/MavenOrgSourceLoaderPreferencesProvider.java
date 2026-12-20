@@ -21,6 +21,10 @@ import java.util.regex.Pattern;
 public class MavenOrgSourceLoaderPreferencesProvider extends JPanel implements PreferencesPanel, DocumentListener, ActionListener {
     public static final String ACTIVATED = "MavenOrgSourceLoaderPreferencesProvider.activated";
     public static final String FILTERS = "MavenOrgSourceLoaderPreferencesProvider.filters";
+    public static final String CONNECT_TIMEOUT_MS = "MavenOrgSourceLoaderPreferencesProvider.connectTimeoutMs";
+    public static final String READ_TIMEOUT_MS = "MavenOrgSourceLoaderPreferencesProvider.readTimeoutMs";
+    public static final String MAX_DOWNLOAD_BYTES = "MavenOrgSourceLoaderPreferencesProvider.maxDownloadBytes";
+    public static final String MAX_RETRIES = "MavenOrgSourceLoaderPreferencesProvider.maxRetries";
 
     public static final String DEFAULT_FILTERS_VALUE =
             "+org +com.google +com.springsource +com.sun -com +java +javax +sun +sunw " +

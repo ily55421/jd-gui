@@ -16,49 +16,198 @@ import org.antlr.v4.runtime.tree.TerminalNode;
 import org.fife.ui.rsyntaxtextarea.SyntaxConstants;
 import org.jd.gui.api.API;
 import org.jd.gui.api.model.Container;
+import org.jd.gui.api.model.Indexes;
 import org.jd.gui.util.concurrent.TaskManager;
+import org.jd.gui.util.concurrent.TaskContext;
+import org.jd.gui.util.concurrent.TaskHandle;
+import org.jd.gui.util.concurrent.TaskType;
 import org.jd.gui.util.exception.ExceptionUtil;
+import org.jd.gui.util.io.RawEntryCopier;
 import org.jd.gui.util.io.TextReader;
+import org.jd.gui.util.io.TextSizePolicy;
 import org.jd.gui.util.parser.antlr.ANTLRJavaParser;
 import org.jd.gui.util.parser.antlr.AbstractJavaListener;
 import org.jd.gui.util.parser.antlr.JavaParser;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.io.InputStream;
 import javax.swing.SwingUtilities;
 import java.util.*;
 import java.util.concurrent.Future;
 
 public class JavaFilePage extends TypePage {
     protected volatile long analyzeVersion = 0L;
-    protected volatile Future<?> analyzeFuture;
+    protected volatile long loadVersion = 0L;
+    protected volatile TaskHandle<Void> analyzeFuture;
+    protected volatile TaskHandle<Void> loadFuture;
+    protected volatile TextSizePolicy.Mode textSizeMode = TextSizePolicy.Mode.FULL;
+    protected volatile boolean previewOnly = false;
 
     public JavaFilePage(API api, Container.Entry entry) {
         super(api, entry);
-        setText("// Parsing...");
-        analyze();
+        long size = Math.max(0L, entry.length());
+        textSizeMode = TextSizePolicy.modeFor(size);
+        if (TextSizePolicy.isAutoAnalysisAllowed(textSizeMode)) {
+            setText("// Parsing...", textSizeMode);
+            if (textSizeMode == TextSizePolicy.Mode.MEDIUM) {
+                showBanner("Large Java file (1-5 MB): folding and full highlighting disabled; links are analyzed after display.",
+                        null, null);
+            }
+            analyze();
+        } else {
+            setText("// Loading...", textSizeMode);
+            loadPlainText(false);
+        }
+    }
+
+    protected static final class PlainLoadResult {
+        final String text;
+        final TextSizePolicy.Mode mode;
+        final boolean previewOnly;
+        final boolean error;
+        final long fullSizeBytes;
+
+        PlainLoadResult(String text, TextSizePolicy.Mode mode, boolean previewOnly, boolean error, long fullSizeBytes) {
+            this.text = text;
+            this.mode = mode;
+            this.previewOnly = previewOnly;
+            this.error = error;
+            this.fullSizeBytes = fullSizeBytes;
+        }
+    }
+
+    /**
+     * 5-10MB 及 >10MB 文件的默认纯文本加载路径；>10MB 仅读取有界预览，不静默截断。
+     */
+    protected void loadPlainText(boolean forceFull) {
+        if (disposed) {
+            return;
+        }
+        final long version = ++loadVersion;
+        TaskHandle<Void> previous = loadFuture;
+        loadFuture = null;
+        if (previous != null) {
+            previous.cancel(false);
+        }
+        if (forceFull) {
+            showBanner("Loading full text...", null, null);
+        }
+        TaskHandle<Void> handle = TaskManager.getInstance().submit(taskGroup, taskScopeKey + "#load",
+                TaskType.TEXT_LOAD, ctx -> {
+            if (ctx.isCancellationRequested()) {
+                return null;
+            }
+            final PlainLoadResult result = loadPlainContent(entry, forceFull, ctx);
+            if (ctx.isCancellationRequested() || disposed || version != loadVersion || result == null) {
+                return null;
+            }
+            SwingUtilities.invokeLater(() -> applyPlainLoad(version, result));
+            return null;
+        });
+        loadFuture = handle;
+        if (handle.isRejected()) {
+            setText("// Task queue busy; reopen this file to retry.");
+        }
+    }
+
+    protected PlainLoadResult loadPlainContent(Container.Entry targetEntry, boolean forceFull, TaskContext ctx) {
+        long size = Math.max(0L, targetEntry.length());
+        TextSizePolicy.Mode mode = forceFull
+                ? TextSizePolicy.Mode.LARGE_FILE
+                : TextSizePolicy.modeFor(size);
+        try (InputStream is = targetEntry.getInputStream()) {
+            if (is == null) {
+                return new PlainLoadResult("// INTERNAL ERROR //", TextSizePolicy.Mode.FULL, false, true, size);
+            }
+            if (ctx.isCancellationRequested()) {
+                return null;
+            }
+            if ((mode == TextSizePolicy.Mode.LARGE_FILE) && !forceFull) {
+                TextReader.Preview preview =
+                        TextReader.readNormalizedPreview(is, TextSizePolicy.previewCharLimit());
+                return new PlainLoadResult(preview.text, mode, preview.truncated, false, size);
+            }
+            String text = TextReader.getNormalizedText(is);
+            if (mode == TextSizePolicy.Mode.FULL) {
+                mode = TextSizePolicy.modeFor(Math.max(size, text.length()));
+            }
+            return new PlainLoadResult(text, mode, false, false, size);
+        } catch (Throwable t) {
+            assert ExceptionUtil.printStackTrace(t);
+            return new PlainLoadResult("// INTERNAL ERROR //", TextSizePolicy.Mode.FULL, false, true, size);
+        }
+    }
+
+    protected void applyPlainLoad(long version, PlainLoadResult result) {
+        if (disposed || (version != loadVersion) || (result == null)) {
+            return;
+        }
+        textSizeMode = result.mode;
+        previewOnly = result.previewOnly;
+        if (result.error) {
+            setText(result.text, result.mode);
+            hideBanner();
+            revalidate();
+            repaint();
+            return;
+        }
+        setText(result.text, result.mode);
+        if (result.mode == TextSizePolicy.Mode.LARGE_FILE) {
+            if (result.previewOnly) {
+                showBanner("Large file mode: showing first " + result.text.length()
+                                + " characters of " + result.fullSizeBytes
+                                + " bytes. Full content is not loaded.",
+                        "Load full text", () -> loadPlainText(true));
+            } else {
+                showBanner("Full file loaded explicitly (" + result.fullSizeBytes
+                                + " bytes). Syntax analysis, folding and full highlighting remain disabled.",
+                        null, null);
+            }
+        } else if (result.mode == TextSizePolicy.Mode.PLAIN_PREVIEW) {
+            showBanner("Large Java file (5-10 MB): plain text preview. Syntax analysis is disabled by default.",
+                    "Analyze syntax", this::analyze);
+        } else if (result.mode == TextSizePolicy.Mode.MEDIUM) {
+            showBanner("Large Java file (1-5 MB): folding and full highlighting disabled; links are analyzed after display.",
+                    null, null);
+        } else {
+            hideBanner();
+        }
+        revalidate();
+        repaint();
     }
 
     protected void analyze() {
+        if (disposed) {
+            return;
+        }
         final long version = ++analyzeVersion;
-        Future<?> previous = analyzeFuture;
+        TaskHandle<Void> previous = analyzeFuture;
         analyzeFuture = null;
         if (previous != null) {
             previous.cancel(false);
         }
         final Container.Entry targetEntry = entry;
 
-        if (disposed) {
-            return;
+        if (!TextSizePolicy.isAutoAnalysisAllowed(textSizeMode)) {
+            showBanner("Analyzing Java syntax...", null, null);
         }
 
-        analyzeFuture = TaskManager.getInstance().cpuExecutor().submit(() -> {
+        TaskHandle<Void> handle = TaskManager.getInstance().submit(taskGroup, taskScopeKey + "#analyze",
+                TaskType.ANALYSIS, ctx -> {
             TypePageData data = computeAnalysis(targetEntry);
 
-            if (Thread.currentThread().isInterrupted() || disposed || version != analyzeVersion) {
-                return;
+            if (ctx.isCancellationRequested() || disposed || version != analyzeVersion) {
+                return null;
             }
 
             SwingUtilities.invokeLater(() -> applyAnalysis(version, data));
+            return null;
         });
+        analyzeFuture = handle;
+        if (handle.isRejected()) {
+            setText("// Task queue busy; reopen this file to retry.");
+        }
     }
 
     /**
@@ -72,8 +221,8 @@ public class JavaFilePage extends TypePage {
         TypePageData data = new TypePageData();
 
         try {
-            // Load content file
-            String text = TextReader.getText(targetEntry.getInputStream()).replace("\r\n", "\n").replace('\r', '\n');
+            // Load content file：流式读取时一次完成换行规范化，减少整串副本
+            String text = TextReader.getNormalizedText(targetEntry.getInputStream());
 
             // Parse once, reuse the same parse tree for declaration and reference listeners
             DeclarationListener declarationListener = new DeclarationListener(targetEntry);
@@ -112,22 +261,61 @@ public class JavaFilePage extends TypePage {
         }
 
         applyTypePageData(data);
-        setText(data.text);
+        setText(data.text, textSizeMode);
+        if (textSizeMode == TextSizePolicy.Mode.PLAIN_PREVIEW) {
+            showBanner("Java syntax analysis complete for this large file (5-10 MB). Folding remains disabled.",
+                    null, null);
+        } else if (textSizeMode == TextSizePolicy.Mode.MEDIUM) {
+            showBanner("Large Java file (1-5 MB): folding and full highlighting disabled; links are analyzed after display.",
+                    null, null);
+        }
         revalidate();
         repaint();
 
         if ((collectionOfFutureIndexes != null) && !collectionOfFutureIndexes.isEmpty()) {
-            indexesChanged(collectionOfFutureIndexes);
+            if (TextSizePolicy.isAutoLinkAllowed(textSizeMode)) {
+                indexesChanged(collectionOfFutureIndexes);
+            } else {
+                // 1-5MB/手动分析：先让文本完成显示，再在后台延迟解析链接
+                final Collection<Future<Indexes>> snapshot = collectionOfFutureIndexes;
+                SwingUtilities.invokeLater(() -> {
+                    if (!disposed) {
+                        indexesChanged(snapshot);
+                    }
+                });
+            }
         }
+    }
+
+    @Override
+    public void save(API api, java.io.OutputStream os) {
+        if (previewOnly) {
+            // 大文件预览模式保存原始条目字节，避免把截断预览当作完整文件保存；
+            // 输入流缺失或读取失败必须抛出，由调用方判定保存失败，不能把空文件/半截文件当作保存成功
+            try {
+                RawEntryCopier.copy(entry, os);
+            } catch (IOException e) {
+                assert ExceptionUtil.printStackTrace(e);
+                throw new UncheckedIOException("Failed to read " + entry.getPath(), e);
+            }
+            return;
+        }
+        super.save(api, os);
     }
 
     @Override
     public void dispose() {
         analyzeVersion++;
-        Future<?> future = analyzeFuture;
+        loadVersion++;
+        TaskHandle<Void> analyzeTask = analyzeFuture;
         analyzeFuture = null;
-        if (future != null) {
-            future.cancel(false);
+        if (analyzeTask != null) {
+            analyzeTask.cancel(false);
+        }
+        TaskHandle<Void> loadTask = loadFuture;
+        loadFuture = null;
+        if (loadTask != null) {
+            loadTask.cancel(false);
         }
         super.dispose();
     }

@@ -57,4 +57,14 @@ public class SourceLoaderService {
 
         return null;
     }
+
+    public void dispose(Container container) {
+        for (SourceLoader provider : providers) {
+            try {
+                provider.dispose(container);
+            } catch (Exception ignore) {
+                // 单个 provider 清理失败不影响其他 provider
+            }
+        }
+    }
 }

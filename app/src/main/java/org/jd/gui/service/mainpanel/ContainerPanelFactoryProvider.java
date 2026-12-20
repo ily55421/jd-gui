@@ -20,6 +20,7 @@ import org.jd.gui.spi.SourceSaver;
 import org.jd.gui.spi.TreeNodeFactory;
 import org.jd.gui.util.exception.ExceptionUtil;
 import org.jd.gui.view.component.panel.TreeTabbedPanel;
+import org.jd.gui.util.concurrent.TaskManager;
 
 import javax.swing.*;
 import javax.swing.tree.DefaultMutableTreeNode;
@@ -56,27 +57,39 @@ public class ContainerPanelFactoryProvider implements PanelFactory {
             this.container = container;
             this.entry = container.getRoot().getParent();
 
+            // EDT 只创建根节点与加载占位；根 children 的读取和节点创建放到后台，EDT 分批挂载
             DefaultMutableTreeNode root = new DefaultMutableTreeNode();
-
-            for (Container.Entry entry : container.getRoot().getChildren()) {
-                TreeNodeFactory factory = api.getTreeNodeFactory(entry);
-                if (factory != null) {
-                    root.add(factory.make(api, entry));
+            DefaultTreeModel model = new DefaultTreeModel(root);
+            tree.setModel(model);
+            loadCustomNode(root, () -> {
+                ArrayList<DefaultMutableTreeNode> children = new ArrayList<>();
+                for (Container.Entry childEntry : container.getRoot().getChildren()) {
+                    TreeNodeFactory factory = api.getTreeNodeFactory(childEntry);
+                    if (factory != null) {
+                        DefaultMutableTreeNode child = factory.make(api, childEntry);
+                        if (child != null) {
+                            children.add(child);
+                        }
+                    }
                 }
-            }
-
-            tree.setModel(new DefaultTreeModel(root));
+                return children;
+            }, null);
         }
 
         @Override
         public void dispose() {
             Object future = getClientProperty("indexes");
             if (future instanceof java.util.concurrent.Future) {
-                ((java.util.concurrent.Future<?>)future).cancel(true);
+                ((java.util.concurrent.Future<?>) future).cancel(false);
             }
             putClientProperty("disposed", Boolean.TRUE);
             super.dispose();
-            container.dispose();
+            // 取消该容器作用域的未开始任务，等待运行中的任务自然结束后再释放 ZipFS/临时文件
+            String scopeKey = TaskManager.containerScopeKey(container.getRoot().getUri());
+            TaskManager.getInstance().disposeScope(scopeKey, () -> {
+                org.jd.gui.service.sourceloader.SourceLoaderService.getInstance().dispose(container);
+                container.dispose();
+            });
         }
 
         // --- ContentIndexable --- //

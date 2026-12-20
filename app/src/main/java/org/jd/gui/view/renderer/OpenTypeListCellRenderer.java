@@ -7,6 +7,7 @@
 
 package org.jd.gui.view.renderer;
 
+import org.jd.gui.util.swing.UiTokens;
 import org.jd.gui.view.bean.OpenTypeListCellBean;
 
 import javax.swing.*;
@@ -24,17 +25,31 @@ public class OpenTypeListCellRenderer implements ListCellRenderer<OpenTypeListCe
     protected JLabel label, info;
 
     public OpenTypeListCellRenderer() {
-        textSelectionColor = UIManager.getColor("List.selectionForeground");
-        textNonSelectionColor = UIManager.getColor("List.foreground");
-        backgroundSelectionColor = UIManager.getColor("List.selectionBackground");
-        backgroundNonSelectionColor = UIManager.getColor("List.background");
-
-        infoSelectionColor = infoColor(textSelectionColor);
-        infoNonSelectionColor = infoColor(textNonSelectionColor);
-
         panel = new JPanel(new BorderLayout());
         panel.add(label = new JLabel(), BorderLayout.WEST);
         panel.add(info = new JLabel(), BorderLayout.CENTER);
+        refreshColors();
+    }
+
+    protected Color lastThemeBackground;
+
+    protected void refreshColors() {
+        lastThemeBackground = UiTokens.background();
+        textSelectionColor = UiTokens.selectionForeground();
+        textNonSelectionColor = UiTokens.foreground();
+        backgroundSelectionColor = UiTokens.selectionBackground();
+        backgroundNonSelectionColor = UiTokens.cardBackground();
+        infoSelectionColor = UiTokens.ensureContrast(
+                infoColor(textSelectionColor), backgroundSelectionColor, UiTokens.BODY_CONTRAST_RATIO);
+        infoNonSelectionColor = UiTokens.ensureContrast(
+                infoColor(textNonSelectionColor), backgroundNonSelectionColor, UiTokens.BODY_CONTRAST_RATIO);
+    }
+
+    protected void refreshColorsIfThemeChanged() {
+        Color current = UiTokens.background();
+        if ((lastThemeBackground == null) || !lastThemeBackground.equals(current)) {
+            refreshColors();
+        }
     }
 
     static protected Color infoColor(Color c) {
@@ -55,6 +70,7 @@ public class OpenTypeListCellRenderer implements ListCellRenderer<OpenTypeListCe
 
     @Override
     public Component getListCellRendererComponent(JList<? extends OpenTypeListCellBean> list, OpenTypeListCellBean value, int index, boolean selected, boolean hasFocus) {
+        refreshColorsIfThemeChanged();
         if (value != null) {
             // Display first level item
             label.setText(value.label);

@@ -24,7 +24,9 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.List;
 
 public abstract class AbstractTypeFileTreeNodeFactoryProvider extends AbstractTreeNodeFactoryProvider {
     protected static final TypeComparator TYPE_COMPARATOR = new TypeComparator();
@@ -86,19 +88,40 @@ public abstract class AbstractTypeFileTreeNodeFactoryProvider extends AbstractTr
         public void populateTreeNode(API api) {
             if (!initialized) {
                 removeAllChildren();
-                // Create type node
-                TypeFactory typeFactory = api.getTypeFactory(entry);
-
-                if (typeFactory != null) {
-                    Collection<Type> types = typeFactory.make(api, entry);
-
-                    for (Type type : types) {
-                        add(new TypeTreeNode(entry, type, new TreeNodeBean(type.getDisplayTypeName(), type.getIcon()), factory));
-                    }
+                for (DefaultMutableTreeNode child : computeChildNodes(api)) {
+                    add(child);
                 }
-                
                 initialized = true;
             }
+        }
+
+        @Override
+        public List<DefaultMutableTreeNode> computeChildNodes(API api) {
+            if (initialized) {
+                return Collections.emptyList();
+            }
+            ArrayList<DefaultMutableTreeNode> result = new ArrayList<>();
+            // Create type node
+            TypeFactory typeFactory = api.getTypeFactory(entry);
+
+            if (typeFactory != null) {
+                Collection<Type> types = typeFactory.make(api, entry);
+
+                for (Type type : types) {
+                    result.add(new TypeTreeNode(entry, type, new TreeNodeBean(type.getDisplayTypeName(), type.getIcon()), factory));
+                }
+            }
+            return result;
+        }
+
+        @Override
+        public void markPopulated() {
+            initialized = true;
+        }
+
+        @Override
+        public boolean isPopulated() {
+            return initialized;
         }
     }
 
@@ -119,61 +142,82 @@ public abstract class AbstractTypeFileTreeNodeFactoryProvider extends AbstractTr
         public void populateTreeNode(API api) {
             if (!initialized) {
                 removeAllChildren();
-
-                String typeName = type.getName();
-
-                // Create inner types
-                Collection<Type> innerTypes = type.getInnerTypes();
-
-                if (innerTypes != null) {
-                    ArrayList<Type> innerTypeList = new ArrayList<>(innerTypes);
-                    innerTypeList.sort(TYPE_COMPARATOR);
-
-                    for (Type innerType : innerTypeList) {
-                        add(new TypeTreeNode(entry, innerType, new TreeNodeBean(innerType.getDisplayInnerTypeName(), innerType.getIcon()), factory));
-                    }
+                for (DefaultMutableTreeNode child : computeChildNodes(api)) {
+                    add(child);
                 }
-
-                // Create fields
-                Collection<Type.Field> fields = type.getFields();
-
-                if (fields != null) {
-                    ArrayList<FieldOrMethodBean> beans = new ArrayList<>(fields.size());
-
-                    for (Type.Field field : fields) {
-                        String fragment = typeName + '-' + field.getName() + '-' + field.getDescriptor();
-                        beans.add(new FieldOrMethodBean(fragment, field.getDisplayName(), field.getIcon()));
-                    }
-
-                    beans.sort(FIELD_OR_METHOD_BEAN_COMPARATOR);
-
-                    for (FieldOrMethodBean bean : beans) {
-                        add(new FieldOrMethodTreeNode(entry, bean.fragment, new TreeNodeBean(bean.label, bean.icon), factory));
-                    }
-                }
-
-                // Create methods
-                Collection<Type.Method> methods = type.getMethods();
-
-                if (methods != null) {
-                    ArrayList<FieldOrMethodBean> beans = new ArrayList<>();
-
-                    for (Type.Method method : methods) {
-                        if (!method.getName().equals("<clinit>")) {
-                            String fragment = typeName + '-' + method.getName() + '-' + method.getDescriptor();
-                            beans.add(new FieldOrMethodBean(fragment, method.getDisplayName(), method.getIcon()));
-                        }
-                    }
-
-                    beans.sort(FIELD_OR_METHOD_BEAN_COMPARATOR);
-
-                    for (FieldOrMethodBean bean : beans) {
-                        add(new FieldOrMethodTreeNode(entry, bean.fragment, new TreeNodeBean(bean.label, bean.icon), factory));
-                    }
-                }
-
                 initialized = true;
             }
+        }
+
+        @Override
+        public List<DefaultMutableTreeNode> computeChildNodes(API api) {
+            if (initialized) {
+                return Collections.emptyList();
+            }
+            ArrayList<DefaultMutableTreeNode> result = new ArrayList<>();
+            String typeName = type.getName();
+
+            // Create inner types
+            Collection<Type> innerTypes = type.getInnerTypes();
+
+            if (innerTypes != null) {
+                ArrayList<Type> innerTypeList = new ArrayList<>(innerTypes);
+                innerTypeList.sort(TYPE_COMPARATOR);
+
+                for (Type innerType : innerTypeList) {
+                    result.add(new TypeTreeNode(entry, innerType, new TreeNodeBean(innerType.getDisplayInnerTypeName(), innerType.getIcon()), factory));
+                }
+            }
+
+            // Create fields
+            Collection<Type.Field> fields = type.getFields();
+
+            if (fields != null) {
+                ArrayList<FieldOrMethodBean> beans = new ArrayList<>(fields.size());
+
+                for (Type.Field field : fields) {
+                    String fragment = typeName + '-' + field.getName() + '-' + field.getDescriptor();
+                    beans.add(new FieldOrMethodBean(fragment, field.getDisplayName(), field.getIcon()));
+                }
+
+                beans.sort(FIELD_OR_METHOD_BEAN_COMPARATOR);
+
+                for (FieldOrMethodBean bean : beans) {
+                    result.add(new FieldOrMethodTreeNode(entry, bean.fragment, new TreeNodeBean(bean.label, bean.icon), factory));
+                }
+            }
+
+            // Create methods
+            Collection<Type.Method> methods = type.getMethods();
+
+            if (methods != null) {
+                ArrayList<FieldOrMethodBean> beans = new ArrayList<>();
+
+                for (Type.Method method : methods) {
+                    if (!method.getName().equals("<clinit>")) {
+                        String fragment = typeName + '-' + method.getName() + '-' + method.getDescriptor();
+                        beans.add(new FieldOrMethodBean(fragment, method.getDisplayName(), method.getIcon()));
+                    }
+                }
+
+                beans.sort(FIELD_OR_METHOD_BEAN_COMPARATOR);
+
+                for (FieldOrMethodBean bean : beans) {
+                    result.add(new FieldOrMethodTreeNode(entry, bean.fragment, new TreeNodeBean(bean.label, bean.icon), factory));
+                }
+            }
+
+            return result;
+        }
+
+        @Override
+        public void markPopulated() {
+            initialized = true;
+        }
+
+        @Override
+        public boolean isPopulated() {
+            return initialized;
         }
     }
 

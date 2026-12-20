@@ -10,6 +10,8 @@ package org.jd.gui.service.type;
 import org.jd.gui.api.API;
 import org.jd.gui.api.model.Container;
 import org.jd.gui.api.model.Type;
+import org.jd.gui.api.model.TypeSummary;
+import org.jd.gui.util.container.ContainerEntryUtil;
 import org.jd.gui.util.exception.ExceptionUtil;
 import org.objectweb.asm.*;
 
@@ -46,77 +48,219 @@ public class ClassFileTypeFactoryProvider extends AbstractTypeFactoryProvider {
     @Override
     public Type make(API api, Container.Entry entry, String fragment) {
         URI key = entry.getUri();
+        JavaType cached = cache.get(key);
+        if (cached != null) {
+            return cached;
+        }
 
-        if (cache.containsKey(key)) {
-            return cache.get(key);
+        JavaType type;
+        try {
+            ResolvedClass resolved = resolveClass(entry, fragment);
+            type = (resolved == null) ? null : new JavaType(resolved.entry, resolved.classReader, -1);
+        } catch (IOException e) {
+            assert ExceptionUtil.printStackTrace(e);
+            type = null;
+        }
+
+        cache.put(key, type);
+        return type;
+    }
+
+    /**
+     * Open Type 列表使用的轻量摘要：单次 ASM 访问，不构造字段/方法/内部类完整模型。
+     */
+    @Override
+    public TypeSummary summarize(API api, Container.Entry entry, String fragment) {
+        if (entry == null) {
+            return null;
+        }
+        final ResolvedClass resolved;
+        try {
+            resolved = resolveClass(entry, fragment);
+        } catch (IOException e) {
+            assert ExceptionUtil.printStackTrace(e);
+            return null;
+        }
+        if (resolved == null) {
+            return null;
+        }
+
+        final String[] names = new String[3]; // name, outerName, innerName
+        final String[] superNameHolder = new String[1];
+        final int[] accessHolder = new int[1];
+
+        resolved.classReader.accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
+                accessHolder[0] = access;
+                names[0] = name;
+                superNameHolder[0] = ((access & Opcodes.ACC_INTERFACE) != 0) && "java/lang/Object".equals(superName) ? null : superName;
+            }
+
+            @Override
+            public void visitInnerClass(String name, String outerName, String innerName, int access) {
+                if ((names[0] != null) && names[0].equals(name)) {
+                    names[1] = outerName;
+                    names[2] = innerName;
+                }
+            }
+        }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+
+        String name = names[0];
+        if (name == null) {
+            return null;
+        }
+        String outerName = names[1];
+        String displayInnerTypeName = names[2];
+        String displayPackageName;
+        String displayTypeName;
+        int lastPackageSeparatorIndex = name.lastIndexOf('/');
+
+        if (lastPackageSeparatorIndex == -1) {
+            displayPackageName = "";
+            if (outerName == null) {
+                displayTypeName = name;
+            } else {
+                displayTypeName = getDisplayTypeName(resolved.entry, outerName, 0) + '.' + displayInnerTypeName;
+            }
         } else {
-            JavaType type;
+            displayPackageName = name.substring(0, lastPackageSeparatorIndex).replace('/', '.');
+            if (outerName == null) {
+                displayTypeName = name;
+            } else {
+                displayTypeName = getDisplayTypeName(resolved.entry, outerName, lastPackageSeparatorIndex) + '.' + displayInnerTypeName;
+            }
+            displayTypeName = displayTypeName.substring(lastPackageSeparatorIndex + 1);
+        }
 
-            try (InputStream is = entry.getInputStream()) {
-                ClassReader classReader = new ClassReader(is);
+        return new TypeSummary(
+                accessHolder[0],
+                name,
+                superNameHolder[0],
+                outerName,
+                displayTypeName,
+                displayInnerTypeName,
+                displayPackageName,
+                getTypeIcon(accessHolder[0]));
+    }
 
-                if ((fragment != null) && (fragment.length() > 0)) {
-                    // Search type name in fragment. URI format : see jd.gui.api.feature.UriOpener
-                    int index = fragment.indexOf('-');
-                    if (index != -1) {
-                        // Keep type name only
-                        fragment = fragment.substring(0, index);
-                    }
+    protected static class ResolvedClass {
+        final Container.Entry entry;
+        final ClassReader classReader;
 
-                    if (!classReader.getClassName().equals(fragment)) {
-                        // Search entry for type name
-                        String entryTypePath = classReader.getClassName() + ".class";
-                        String fragmentTypePath = fragment + ".class";
+        ResolvedClass(Container.Entry entry, ClassReader classReader) {
+            this.entry = entry;
+            this.classReader = classReader;
+        }
+    }
 
-                        while (true) {
-                            if (entry.getPath().endsWith(entryTypePath)) {
-                                // Entry path ends with the internal class name
-                                String pathToFound = entry.getPath().substring(0, entry.getPath().length() - entryTypePath.length()) + fragmentTypePath;
-                                Container.Entry entryFound = null;
+    /**
+     * 读取 class 并处理 fragment 指向的内部类：与 make() 共用同一套路径解析规则。
+     */
+    protected ResolvedClass resolveClass(Container.Entry entry, String fragment) throws IOException {
+        try (InputStream is = entry.getInputStream()) {
+            if (is == null) {
+                return null;
+            }
+            ClassReader classReader = new ClassReader(is);
 
-                                for (Container.Entry e : entry.getParent().getChildren()) {
-                                    if (e.getPath().equals(pathToFound)) {
-                                        entryFound = e;
-                                        break;
-                                    }
+            if ((fragment != null) && (fragment.length() > 0)) {
+                // Search type name in fragment. URI format : see jd.gui.api.feature.UriOpener
+                int index = fragment.indexOf('-');
+                if (index != -1) {
+                    // Keep type name only
+                    fragment = fragment.substring(0, index);
+                }
+
+                if (!classReader.getClassName().equals(fragment)) {
+                    // Search entry for type name
+                    String entryTypePath = classReader.getClassName() + ".class";
+                    String fragmentTypePath = fragment + ".class";
+
+                    while (true) {
+                        if (entry.getPath().endsWith(entryTypePath)) {
+                            // Entry path ends with the internal class name
+                            String pathToFound = entry.getPath().substring(0, entry.getPath().length() - entryTypePath.length()) + fragmentTypePath;
+                            Container.Entry entryFound = null;
+
+                            for (Container.Entry e : entry.getParent().getChildren()) {
+                                if (e.getPath().equals(pathToFound)) {
+                                    entryFound = e;
+                                    break;
                                 }
-
-                                if (entryFound == null)
-                                    return null;
-
-                                entry = entryFound;
-
-                                try (InputStream is2 = entry.getInputStream()) {
-                                    classReader = new ClassReader(is2);
-                                } catch (IOException e) {
-                                    assert ExceptionUtil.printStackTrace(e);
-                                    return null;
-                                }
-                                break;
                             }
 
-                            // Truncated path ? Cut first package name and retry
-                            int firstPackageSeparatorIndex = entryTypePath.indexOf('/');
-                            if (firstPackageSeparatorIndex == -1) {
-                                // Nothing to cut -> Stop
+                            if (entryFound == null) {
                                 return null;
                             }
 
-                            entryTypePath = entryTypePath.substring(firstPackageSeparatorIndex + 1);
-                            fragmentTypePath = fragmentTypePath.substring(fragmentTypePath.indexOf('/') + 1);
+                            entry = entryFound;
+
+                            try (InputStream is2 = entry.getInputStream()) {
+                                classReader = new ClassReader(is2);
+                            } catch (IOException e) {
+                                assert ExceptionUtil.printStackTrace(e);
+                                return null;
+                            }
+                            break;
                         }
+
+                        // Truncated path ? Cut first package name and retry
+                        int firstPackageSeparatorIndex = entryTypePath.indexOf('/');
+                        if (firstPackageSeparatorIndex == -1) {
+                            // Nothing to cut -> Stop
+                            return null;
+                        }
+
+                        entryTypePath = entryTypePath.substring(firstPackageSeparatorIndex + 1);
+                        fragmentTypePath = fragmentTypePath.substring(fragmentTypePath.indexOf('/') + 1);
                     }
                 }
-
-                type = new JavaType(entry, classReader, -1);
-            } catch (IOException e) {
-                assert ExceptionUtil.printStackTrace(e);
-                type = null;
             }
 
-            cache.put(key, type);
-            return type;
+            return new ResolvedClass(entry, classReader);
         }
+    }
+
+    protected static String getDisplayTypeName(Container.Entry entry, String name, int packageLength) {
+        int indexDollar = name.lastIndexOf('$');
+
+        if (indexDollar > packageLength) {
+            Container.Entry outerEntry = findEntry(entry, name);
+
+            if (outerEntry != null) {
+                try (InputStream is = outerEntry.getInputStream()) {
+                    ClassReader classReader = new ClassReader(is);
+                    InnerClassVisitor classVisitor = new InnerClassVisitor(name);
+
+                    classReader.accept(classVisitor, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+
+                    String outerName = classVisitor.getOuterName();
+
+                    if (outerName != null) {
+                        // Inner class path found => Recursive call
+                        return getDisplayTypeName(outerEntry, outerName, packageLength) + '.' + classVisitor.getInnerName();
+                    }
+                } catch (IOException e) {
+                    assert ExceptionUtil.printStackTrace(e);
+                }
+            }
+        }
+
+        return name;
+    }
+
+    protected static Container.Entry findEntry(Container.Entry context, String typeName) {
+        if ((context == null) || (typeName == null) || (context.getParent() == null)) {
+            return null;
+        }
+        for (Container.Entry e : context.getParent().getChildren()) {
+            if (!e.isDirectory() && e.getPath().endsWith(".class")
+                    && typeName.equals(ContainerEntryUtil.getInternalName(e))) {
+                return e;
+            }
+        }
+        return null;
     }
 
     static class JavaType implements Type {
@@ -270,17 +414,7 @@ public class ClassFileTypeFactoryProvider extends AbstractTypeFactoryProvider {
         }
 
         protected Container.Entry getEntry(String typeName) {
-            if (typeName == null) {
-                return null;
-            }
-            for (Container.Entry e : entry.getParent().getChildren()) {
-                if (!e.isDirectory() && e.getPath().endsWith(".class")
-                        && typeName.equals(org.jd.gui.util.container.ContainerEntryUtil.getInternalName(e))) {
-                    return e;
-                }
-            }
-
-            return null;
+            return findEntry(entry, typeName);
         }
 
         @Override public int getFlags() { return access; }

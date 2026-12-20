@@ -20,7 +20,10 @@ import javax.swing.*;
 import javax.swing.tree.DefaultMutableTreeNode;
 import java.io.File;
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
 
 public class DirectoryTreeNodeFactoryProvider extends AbstractTreeNodeFactoryProvider {
     protected static final ImageIcon ICON = new ImageIcon(DirectoryTreeNodeFactoryProvider.class.getClassLoader().getResource("org/jd/gui/images/folder.gif"));
@@ -78,26 +81,49 @@ public class DirectoryTreeNodeFactoryProvider extends AbstractTreeNodeFactoryPro
         public void populateTreeNode(API api) {
             if (!initialized) {
                 removeAllChildren();
-
-                Collection<Container.Entry> entries = getChildren();
-
-                while (entries.size() == 1) {
-                    Entry child = entries.iterator().next();
-                    if (!child.isDirectory() || api.getTreeNodeFactory(child) != this) {
-                        break;
-                    }
-                    entries = child.getChildren();
+                for (DefaultMutableTreeNode child : computeChildNodes(api)) {
+                    add(child);
                 }
-
-                for (Entry entry : entries) {
-                    TreeNodeFactory factory = api.getTreeNodeFactory(entry);
-                    if (factory != null) {
-                        add(factory.make(api, entry));
-                    }
-                }
-
                 initialized = true;
             }
+        }
+
+        @Override
+        public List<DefaultMutableTreeNode> computeChildNodes(API api) {
+            if (initialized) {
+                return Collections.emptyList();
+            }
+            ArrayList<DefaultMutableTreeNode> result = new ArrayList<>();
+            Collection<Container.Entry> entries = getChildren();
+
+            while (entries.size() == 1) {
+                Entry child = entries.iterator().next();
+                if (!child.isDirectory() || api.getTreeNodeFactory(child) != this) {
+                    break;
+                }
+                entries = child.getChildren();
+            }
+
+            for (Entry entry : entries) {
+                TreeNodeFactory factory = api.getTreeNodeFactory(entry);
+                if (factory != null) {
+                    DefaultMutableTreeNode child = factory.make(api, entry);
+                    if (child != null) {
+                        result.add(child);
+                    }
+                }
+            }
+            return result;
+        }
+
+        @Override
+        public void markPopulated() {
+            initialized = true;
+        }
+
+        @Override
+        public boolean isPopulated() {
+            return initialized;
         }
 
         public Collection<Container.Entry> getChildren() { return entry.getChildren(); }

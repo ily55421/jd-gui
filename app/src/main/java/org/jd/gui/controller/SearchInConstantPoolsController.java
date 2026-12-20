@@ -18,6 +18,10 @@ import org.jd.gui.spi.TypeFactory;
 import org.jd.gui.util.concurrent.BoundedCache;
 import org.jd.gui.util.exception.ExceptionUtil;
 import org.jd.gui.util.function.TriConsumer;
+import org.jd.gui.util.concurrent.TaskGroup;
+import org.jd.gui.util.concurrent.TaskHandle;
+import org.jd.gui.util.concurrent.TaskManager;
+import org.jd.gui.util.concurrent.TaskType;
 import org.jd.gui.view.SearchInConstantPoolsView;
 
 import javax.swing.JFrame;
@@ -50,7 +54,8 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
     protected long indexesVersion = 0L;
 
     protected final javax.swing.Timer debounceTimer;
-    protected Future<?> currentFuture;
+    protected final TaskGroup taskGroup = TaskManager.getInstance().scope("constant-pool-search-controller");
+    protected TaskHandle<Void> currentFuture;
     protected volatile long requestId = 0L;
     protected volatile boolean disposed = false;
 
@@ -122,7 +127,7 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
         if (debounceTimer.isRunning()) {
             debounceTimer.stop();
         }
-        Future<?> future = currentFuture;
+        TaskHandle<Void> future = currentFuture;
         currentFuture = null;
         if (future != null) {
             future.cancel(false);
@@ -135,6 +140,7 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
     public void dispose() {
         disposed = true;
         cancelSearch();
+        taskGroup.dispose();
         cache.clear();
         delegatingFilterContainers = Collections.emptyList();
     }
@@ -171,7 +177,7 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
         if (debounceTimer.isRunning()) {
             debounceTimer.stop();
         }
-        Future<?> previous = currentFuture;
+        TaskHandle<Void> previous = currentFuture;
         currentFuture = null;
         if (previous != null) {
             previous.cancel(false);
@@ -190,17 +196,18 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
         final String query = pattern;
         final int currentFlags = flags;
         final Collection<Future<Indexes>> futuresSnapshot = collectionOfFutureIndexes;
-        final BooleanSupplier cancelled = () -> isStale(req);
+        final BooleanSupplier cancelledSnapshot = () -> isStale(req);
 
         searchInConstantPoolsView.showWaitCursor();
-        currentFuture = executor.submit(() -> {
+        currentFuture = TaskManager.getInstance().submit(taskGroup, "constant-pool-tree", TaskType.SEARCH, ctx -> {
+            final BooleanSupplier cancelled = () -> ctx.isCancellationRequested() || cancelledSnapshot.getAsBoolean();
             int matchingTypeCount = 0;
             ArrayList<DelegatingFilterContainer> containers = new ArrayList<>();
 
             try {
                 for (Future<Indexes> futureIndexes : futuresSnapshot) {
                     if (cancelled.getAsBoolean()) {
-                        return;
+                        return null;
                     }
                     if (futureIndexes.isDone() && !futureIndexes.isCancelled()) {
                         Indexes indexes = futureIndexes.get();
@@ -209,7 +216,7 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
                         filter(indexes, query, currentFlags, matchingEntries, cancelled);
 
                         if (cancelled.getAsBoolean()) {
-                            return;
+                            return null;
                         }
 
                         if (!matchingEntries.isEmpty()) {
@@ -229,7 +236,7 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
                             // TODO In a future release, display matching strings, types, inner-types, fields and methods, not only matching files
                             matchingEntries = getOuterEntries(matchingEntries, cancelled);
                             if (cancelled.getAsBoolean()) {
-                                return;
+                                return null;
                             }
 
                             matchingTypeCount += matchingEntries.size();
@@ -244,7 +251,7 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
             }
 
             if (cancelled.getAsBoolean()) {
-                return;
+                return null;
             }
 
             final int count = matchingTypeCount;
@@ -258,7 +265,11 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
                 searchInConstantPoolsView.hideWaitCursor();
                 searchInConstantPoolsView.updateTree(snapshot, count);
             });
+            return null;
         });
+        if (currentFuture.isRejected()) {
+            searchInConstantPoolsView.hideWaitCursor();
+        }
     }
 
     protected HashSet<Container.Entry> getOuterEntries(Set<Container.Entry> matchingEntries, BooleanSupplier cancelled) {

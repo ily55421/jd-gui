@@ -146,4 +146,53 @@ public final class WindowGeometry {
         }
         return false;
     }
+
+    /**
+     * 纯函数：按可用区域比例限制组件尺寸，同时满足最小尺寸（最小尺寸不会超过上限）。
+     */
+    public static Dimension limitSize(Dimension preferred, Dimension minimum,
+                                      int availableWidth, int availableHeight,
+                                      double maxWidthRatio, double maxHeightRatio) {
+        double wr = Math.max(0.05, Math.min(1.0, maxWidthRatio));
+        double hr = Math.max(0.05, Math.min(1.0, maxHeightRatio));
+        int maxW = Math.max(1, (int) Math.floor(Math.max(1, availableWidth) * wr));
+        int maxH = Math.max(1, (int) Math.floor(Math.max(1, availableHeight) * hr));
+        int minW = (minimum == null) ? 1 : Math.max(1, Math.min(minimum.width, maxW));
+        int minH = (minimum == null) ? 1 : Math.max(1, Math.min(minimum.height, maxH));
+        int prefW = (preferred == null) ? minW : preferred.width;
+        int prefH = (preferred == null) ? minH : preferred.height;
+        int width = Math.max(minW, Math.min(prefW, maxW));
+        int height = Math.max(minH, Math.min(prefH, maxH));
+        return new Dimension(width, height);
+    }
+
+    /**
+     * 纯函数：将弹窗位置钳制在指定屏幕可用区域内（兼容副屏负坐标）。
+     */
+    public static Point clampLocation(Point requested, Dimension size, Rectangle available) {
+        if (available == null) {
+            available = new Rectangle(0, 0, 1280, 800);
+        }
+        int w = (size == null) ? 0 : Math.max(1, Math.min(size.width, available.width));
+        int h = (size == null) ? 0 : Math.max(1, Math.min(size.height, available.height));
+        int x = (requested == null) ? available.x : requested.x;
+        int y = (requested == null) ? available.y : requested.y;
+        x = Math.max(available.x, Math.min(x, available.x + available.width - w));
+        y = Math.max(available.y, Math.min(y, available.y + available.height - h));
+        return new Point(x, y);
+    }
+
+    /**
+     * 纯函数：在指定屏幕可用区域内适配弹窗尺寸与位置。
+     */
+    public static Rectangle fitToAvailable(Rectangle desired, Dimension minimum, Rectangle available,
+                                           double maxWidthRatio, double maxHeightRatio) {
+        if (available == null) {
+            available = new Rectangle(0, 0, 1280, 800);
+        }
+        Dimension size = limitSize(desired == null ? null : desired.getSize(), minimum,
+                available.width, available.height, maxWidthRatio, maxHeightRatio);
+        Point location = clampLocation(desired == null ? null : desired.getLocation(), size, available);
+        return new Rectangle(location, size);
+    }
 }

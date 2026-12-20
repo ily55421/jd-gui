@@ -17,6 +17,9 @@ import org.jd.gui.view.data.TreeNodeBean;
 import javax.swing.*;
 import javax.swing.tree.DefaultMutableTreeNode;
 import java.io.File;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 public class ZipFileTreeNodeFactoryProvider extends DirectoryTreeNodeFactoryProvider {
     protected static final ImageIcon ICON = new ImageIcon(ZipFileTreeNodeFactoryProvider.class.getClassLoader().getResource("org/jd/gui/images/zip_obj.png"));
@@ -41,19 +44,23 @@ public class ZipFileTreeNodeFactoryProvider extends DirectoryTreeNodeFactoryProv
         }
 
         // --- TreeNodeExpandable --- //
-        public void populateTreeNode(API api) {
-            if (!initialized) {
-                removeAllChildren();
+        @Override
+        public List<DefaultMutableTreeNode> computeChildNodes(API api) {
+            if (initialized) {
+                return Collections.emptyList();
+            }
+            ArrayList<DefaultMutableTreeNode> result = new ArrayList<>();
 
-                for (Container.Entry e : getChildren()) {
-                    TreeNodeFactory factory = api.getTreeNodeFactory(e);
-                    if (factory != null) {
-                        add(factory.make(api, e));
+            for (Container.Entry e : getChildren()) {
+                TreeNodeFactory factory = api.getTreeNodeFactory(e);
+                if (factory != null) {
+                    DefaultMutableTreeNode child = factory.make(api, e);
+                    if (child != null) {
+                        result.add(child);
                     }
                 }
-
-                initialized = true;
             }
+            return result;
         }
     }
 }

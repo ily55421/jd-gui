@@ -15,8 +15,13 @@ import org.jd.gui.api.feature.UriGettable;
 import org.jd.gui.api.feature.UriOpenable;
 import org.jd.gui.api.model.Container;
 import org.jd.gui.api.model.Indexes;
-import org.jd.gui.api.model.Type;
 import org.jd.gui.util.exception.ExceptionUtil;
+import org.jd.gui.api.model.Type;
+import org.jd.gui.util.concurrent.TaskGroup;
+import org.jd.gui.util.concurrent.TaskHandle;
+import org.jd.gui.util.concurrent.TaskManager;
+import org.jd.gui.util.concurrent.TaskType;
+import org.jd.gui.util.swing.UiTokens;
 import org.jd.gui.util.index.IndexesUtil;
 import org.jd.gui.util.matcher.DescriptorMatcher;
 
@@ -27,6 +32,7 @@ import java.util.*;
 import java.util.List;
 import java.util.concurrent.Future;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -42,12 +48,16 @@ public abstract class TypePage extends CustomLineNumbersPage implements UriGetta
 
     protected volatile boolean disposed = false;
     protected final java.util.concurrent.atomic.AtomicLong linkRequestVersion = new java.util.concurrent.atomic.AtomicLong();
-    protected volatile Future<?> linkFuture;
+    protected final TaskGroup taskGroup;
+    protected final String taskScopeKey;
+    protected volatile TaskHandle<Void> linkFuture;
 
     public TypePage(API api, Container.Entry entry) {
         // Init attributes
         this.api = api;
         this.entry = entry;
+        this.taskGroup = TaskManager.getInstance().scope(TaskManager.containerScopeKey(entry));
+        this.taskScopeKey = (entry.getUri() == null) ? "entry" : entry.getUri().toString();
     }
 
     @Override
@@ -153,7 +163,7 @@ public abstract class TypePage extends CustomLineNumbersPage implements UriGetta
         }
 
         if ((ranges != null) && !ranges.isEmpty()) {
-            textArea.setMarkAllHighlightColor(SELECT_HIGHLIGHT_COLOR);
+            textArea.setMarkAllHighlightColor(UiTokens.editorLinkHighlightBackground());
             Marker.markAll(textArea, ranges);
             ranges.sort(null);
             setCaretPositionAndCenter(ranges.get(0));
@@ -350,7 +360,7 @@ public abstract class TypePage extends CustomLineNumbersPage implements UriGetta
 
         final ArrayList<ReferenceData> referencesSnapshot = new ArrayList<>(references);
         final long version = linkRequestVersion.incrementAndGet();
-        Future<?> previous = linkFuture;
+        TaskHandle<Void> previous = linkFuture;
         linkFuture = null;
         if (previous != null) {
             previous.cancel(false);
@@ -360,24 +370,43 @@ public abstract class TypePage extends CustomLineNumbersPage implements UriGetta
         }
 
         final Container.Entry anchorEntry = entry;
-        linkFuture = org.jd.gui.util.concurrent.TaskManager.getInstance().cpuExecutor().submit(() -> {
+        linkFuture = TaskManager.getInstance().submit(taskGroup, taskScopeKey + "#links", TaskType.ANALYSIS, ctx -> {
             final ArrayList<LinkUpdate> updates = new ArrayList<>(referencesSnapshot.size());
+            final BooleanSupplier cancelled = () -> ctx.isCancellationRequested()
+                    || Thread.currentThread().isInterrupted()
+                    || disposed || (version != linkRequestVersion.get());
+            final LinkResolutionCache resolutionCache = new LinkResolutionCache();
 
-            for (ReferenceData reference : referencesSnapshot) {
-                if (Thread.currentThread().isInterrupted() || disposed || (version != linkRequestVersion.get())) {
-                    return;
+            for (int referenceIndex = 0; referenceIndex < referencesSnapshot.size(); referenceIndex++) {
+                if ((referenceIndex & 15) == 0 && cancelled.getAsBoolean()) {
+                    return null;
                 }
 
+                ReferenceData reference = referencesSnapshot.get(referenceIndex);
                 String typeName = reference.typeName;
                 boolean enabled = false;
                 String resolvedTypeName = null;
 
                 if (reference.name == null) {
-                    enabled = containsTypeDeclaration(futuresSnapshot, typeName);
+                    Boolean exists = resolutionCache.typeExists.get(typeName);
+                    if (exists == null) {
+                        exists = Boolean.valueOf(containsTypeDeclaration(futuresSnapshot, typeName));
+                        resolutionCache.typeExists.put(typeName, exists);
+                    }
+                    enabled = exists.booleanValue();
                 } else {
                     try {
-                        resolvedTypeName = searchTypeHavingMember(typeName, reference.name, reference.descriptor,
-                                anchorEntry, futuresSnapshot, new HashSet<>(), 0);
+                        String memberKey = buildMemberCacheKey(typeName, reference.name, reference.descriptor);
+                        if (resolutionCache.memberResults.containsKey(memberKey)) {
+                            resolvedTypeName = resolutionCache.memberResults.get(memberKey);
+                        } else {
+                            resolvedTypeName = searchTypeHavingMember(typeName, reference.name, reference.descriptor,
+                                    anchorEntry, futuresSnapshot, new HashSet<>(), 0, resolutionCache, cancelled);
+                            if (cancelled.getAsBoolean()) {
+                                return null;
+                            }
+                            resolutionCache.memberResults.put(memberKey, resolvedTypeName);
+                        }
                         if (resolvedTypeName != null) {
                             enabled = true;
                         }
@@ -412,6 +441,7 @@ public abstract class TypePage extends CustomLineNumbersPage implements UriGetta
                     textArea.repaint();
                 }
             });
+            return null;
         });
     }
 
@@ -419,7 +449,7 @@ public abstract class TypePage extends CustomLineNumbersPage implements UriGetta
     public void dispose() {
         disposed = true;
         linkRequestVersion.incrementAndGet();
-        Future<?> future = linkFuture;
+        TaskHandle<Void> future = linkFuture;
         linkFuture = null;
         if (future != null) {
             future.cancel(false);
@@ -472,34 +502,24 @@ public abstract class TypePage extends CustomLineNumbersPage implements UriGetta
         return false;
     }
 
-    @SuppressWarnings("unchecked")
     protected String searchTypeHavingMember(String typeName, String name, String descriptor, Container.Entry anchorEntry,
             Collection<Future<Indexes>> futures, Set<String> visited, int depth) {
+        return searchTypeHavingMember(typeName, name, descriptor, anchorEntry, futures, visited, depth,
+                new LinkResolutionCache(), () -> Thread.currentThread().isInterrupted());
+    }
+
+    @SuppressWarnings("unchecked")
+    protected String searchTypeHavingMember(String typeName, String name, String descriptor, Container.Entry anchorEntry,
+            Collection<Future<Indexes>> futures, Set<String> visited, int depth,
+            LinkResolutionCache resolutionCache, BooleanSupplier cancelled) {
         if ((typeName == null) || typeName.isEmpty() || (depth > 32) || !visited.add(typeName)) {
             return null;
         }
-        if (Thread.currentThread().isInterrupted()) {
+        if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
             return null;
         }
 
-        ArrayList<Container.Entry> entries = new ArrayList<>();
-
-        try {
-            for (Future<Indexes> futureIndexes : futures) {
-                if (futureIndexes.isDone() && !futureIndexes.isCancelled()) {
-                    Map<String, Collection> index = futureIndexes.get().getIndex("typeDeclarations");
-                    if (index != null) {
-                        Collection<Container.Entry> collection = index.get(typeName);
-                        if (collection != null) {
-                            entries.addAll(collection);
-                        }
-                    }
-                }
-            }
-        } catch (Exception e) {
-            assert ExceptionUtil.printStackTrace(e);
-        }
-
+        List<Container.Entry> entries = getTypeEntries(typeName, futures, resolutionCache);
         if (entries.isEmpty()) {
             return null;
         }
@@ -518,17 +538,10 @@ public abstract class TypePage extends CustomLineNumbersPage implements UriGetta
         List<Container.Entry> targets = sameContainerEntries.isEmpty() ? entries : sameContainerEntries;
 
         for (Container.Entry target : targets) {
-            if (Thread.currentThread().isInterrupted()) {
+            if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
                 return null;
             }
-            Type type;
-            try {
-                org.jd.gui.spi.TypeFactory typeFactory = api.getTypeFactory(target);
-                type = (typeFactory == null) ? null : typeFactory.make(api, target, typeName);
-            } catch (Exception e) {
-                assert ExceptionUtil.printStackTrace(e);
-                continue;
-            }
+            Type type = getTypeForResolution(target, typeName, resolutionCache);
 
             if (type != null) {
                 if ((descriptor != null) && (descriptor.indexOf('(') == -1)) {
@@ -547,8 +560,9 @@ public abstract class TypePage extends CustomLineNumbersPage implements UriGetta
                     }
                 }
 
-                // Not found -> Search in super type
-                String typeOwnerName = searchTypeHavingMember(type.getSuperName(), name, descriptor, target, futures, visited, depth + 1);
+                // Not found -> Search in super type（保留 path visited 防止循环继承）
+                String typeOwnerName = searchTypeHavingMember(type.getSuperName(), name, descriptor, target, futures,
+                        visited, depth + 1, resolutionCache, cancelled);
                 if (typeOwnerName != null) {
                     return typeOwnerName;
                 }
@@ -556,6 +570,62 @@ public abstract class TypePage extends CustomLineNumbersPage implements UriGetta
         }
 
         return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    protected List<Container.Entry> getTypeEntries(String typeName, Collection<Future<Indexes>> futures,
+                                                    LinkResolutionCache resolutionCache) {
+        List<Container.Entry> cached = resolutionCache.typeEntries.get(typeName);
+        if (cached != null) {
+            return cached;
+        }
+        ArrayList<Container.Entry> entries = new ArrayList<>();
+        try {
+            for (Future<Indexes> futureIndexes : futures) {
+                if (futureIndexes.isDone() && !futureIndexes.isCancelled()) {
+                    Map<String, Collection> index = futureIndexes.get().getIndex("typeDeclarations");
+                    if (index != null) {
+                        Collection<Container.Entry> collection = index.get(typeName);
+                        if (collection != null) {
+                            entries.addAll(collection);
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            assert ExceptionUtil.printStackTrace(e);
+        }
+        resolutionCache.typeEntries.put(typeName, entries);
+        return entries;
+    }
+
+    protected Type getTypeForResolution(Container.Entry target, String typeName, LinkResolutionCache resolutionCache) {
+        String typeKey = target.getUri() + "***" + typeName;
+        if (resolutionCache.types.containsKey(typeKey)) {
+            return resolutionCache.types.get(typeKey);
+        }
+        Type type;
+        try {
+            org.jd.gui.spi.TypeFactory typeFactory = api.getTypeFactory(target);
+            type = (typeFactory == null) ? null : typeFactory.make(api, target, typeName);
+        } catch (Exception e) {
+            assert ExceptionUtil.printStackTrace(e);
+            type = null;
+        }
+        resolutionCache.types.put(typeKey, type);
+        return type;
+    }
+
+    protected static String buildMemberCacheKey(String typeName, String memberName, String descriptor) {
+        return typeName + "***" + memberName + "***" + descriptor;
+    }
+
+    /** 一次页面链接分析请求内共享的解析缓存；请求结束后丢弃，索引变化即失效。 */
+    protected static class LinkResolutionCache {
+        final HashMap<String, String> memberResults = new HashMap<>();
+        final HashMap<String, Boolean> typeExists = new HashMap<>();
+        final HashMap<String, List<Container.Entry>> typeEntries = new HashMap<>();
+        final HashMap<String, Type> types = new HashMap<>();
     }
 
     public static class StringData {

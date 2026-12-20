@@ -140,10 +140,11 @@ public class DynamicPage
     protected static class DelegatedEntry implements Container.Entry {
         protected Container.Entry entry;
         protected String source;
-
+        protected long sourceLength;
         DelegatedEntry(Container.Entry entry, String source) {
             this.entry = entry;
             this.source = source;
+            this.sourceLength = (source == null) ? 0L : source.length();
         }
 
         @Override public Container getContainer() { return entry.getContainer(); }
@@ -151,8 +152,8 @@ public class DynamicPage
         @Override public URI getUri() { return entry.getUri(); }
         @Override public String getPath() { return entry.getPath(); }
         @Override public boolean isDirectory() { return entry.isDirectory(); }
-        @Override public long length() { return entry.length(); }
-        @Override public InputStream getInputStream() { return new ByteArrayInputStream(source.getBytes()); }
+        @Override public long length() { return sourceLength; }
+        @Override public InputStream getInputStream() { return new ByteArrayInputStream(source.getBytes(java.nio.charset.StandardCharsets.UTF_8)); }
         @Override public Collection<Container.Entry> getChildren() { return entry.getChildren(); }
     }
 }

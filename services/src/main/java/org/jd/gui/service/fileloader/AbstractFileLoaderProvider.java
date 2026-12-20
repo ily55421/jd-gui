@@ -26,34 +26,79 @@ import java.util.Collections;
 
 public abstract class AbstractFileLoaderProvider implements FileLoader {
     protected <T extends JComponent & UriGettable> T load(API api, File file, Path rootPath) {
+        // 后台阶段：只做容器创建与根 children 读取（不触碰 Swing）
         ContainerEntry parentEntry = new ContainerEntry(file);
         ContainerFactory containerFactory = api.getContainerFactory(rootPath);
 
-        if (containerFactory != null) {
-            Container container = containerFactory.make(api, parentEntry, rootPath);
+        if (containerFactory == null) {
+            return null;
+        }
+        Container container = containerFactory.make(api, parentEntry, rootPath);
+        if (container == null) {
+            return null;
+        }
+        parentEntry.setChildren(container.getRoot().getChildren());
 
-            if (container != null) {
-                parentEntry.setChildren(container.getRoot().getChildren());
+        // EDT 阶段：只创建/挂载 Swing 面板，失败时释放容器避免 ZipFS/临时文件泄漏
+        return runOnEdt(() -> {
+            PanelFactory panelFactory = api.getMainPanelFactory(container);
+            if (panelFactory == null) {
+                disposeQuietly(container);
+                return null;
+            }
+            T mainPanel = panelFactory.make(api, container);
+            if (mainPanel == null) {
+                disposeQuietly(container);
+                return null;
+            }
+            TreeNodeFactory treeNodeFactory = api.getTreeNodeFactory(parentEntry);
+            Object data = (treeNodeFactory != null) ? treeNodeFactory.make(api, parentEntry).getUserObject() : null;
+            Icon icon = (data instanceof TreeNodeData) ? ((TreeNodeData)data).getIcon() : null;
+            String location = file.getPath();
 
-                PanelFactory panelFactory = api.getMainPanelFactory(container);
+            api.addPanel(file.getName(), icon, "Location: " + location, mainPanel);
+            return mainPanel;
+        });
+    }
 
-                if (panelFactory != null) {
-                    T mainPanel = panelFactory.make(api, container);
+    protected static void disposeQuietly(Container container) {
+        try {
+            container.dispose();
+        } catch (Exception ignore) {
+            // 忽略清理失败
+        }
+    }
 
-                    if (mainPanel != null) {
-                        TreeNodeFactory treeNodeFactory = api.getTreeNodeFactory(parentEntry);
-                        Object data = (treeNodeFactory != null) ? treeNodeFactory.make(api, parentEntry).getUserObject() : null;
-                        Icon icon = (data instanceof TreeNodeData) ? ((TreeNodeData)data).getIcon() : null;
-                        String location = file.getPath();
-
-                        api.addPanel(file.getName(), icon, "Location: " + location, mainPanel);
-                        return mainPanel;
-                    }
-                }
+    /** 在 EDT 执行并等待结果；若当前已在 EDT 则直接执行。 */
+    protected static <T> T runOnEdt(java.util.concurrent.Callable<T> callable) {
+        if (SwingUtilities.isEventDispatchThread()) {
+            try {
+                return callable.call();
+            } catch (Exception e) {
+                assert ExceptionUtil.printStackTrace(e);
+                return null;
             }
         }
-
-        return null;
+        final java.util.concurrent.atomic.AtomicReference<T> result = new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicReference<Exception> error = new java.util.concurrent.atomic.AtomicReference<>();
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                try {
+                    result.set(callable.call());
+                } catch (Exception e) {
+                    error.set(e);
+                }
+            });
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            error.set(e);
+        }
+        if (error.get() != null) {
+            assert ExceptionUtil.printStackTrace(error.get());
+        }
+        return result.get();
     }
 
     protected static class ContainerEntry implements Container.Entry {

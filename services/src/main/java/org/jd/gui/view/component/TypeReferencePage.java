@@ -10,6 +10,7 @@ package org.jd.gui.view.component;
 import org.fife.ui.rsyntaxtextarea.DocumentRange;
 import org.fife.ui.rtextarea.Marker;
 import org.jd.gui.util.exception.ExceptionUtil;
+import org.jd.gui.util.swing.UiTokens;
 
 import java.net.URI;
 import java.util.ArrayList;
@@ -87,7 +88,7 @@ public abstract class TypeReferencePage extends HyperlinkPage {
         }
 
         if ((ranges != null) && !ranges.isEmpty()) {
-            textArea.setMarkAllHighlightColor(SELECT_HIGHLIGHT_COLOR);
+            textArea.setMarkAllHighlightColor(UiTokens.editorLinkHighlightBackground());
             Marker.markAll(textArea, ranges);
             ranges.sort(null);
             setCaretPositionAndCenter(ranges.get(0));
