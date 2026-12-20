@@ -65,4 +65,30 @@ import java.util.Map;
  */
 public interface Indexes {
     Map<String, Collection> getIndex(String name);
+
+    /**
+     * 显式索引版本号：每次容器重新索引后递增，用于缓存失效判断。
+     */
+    default long getVersion() {
+        return System.identityHashCode(this);
+    }
+
+    static long collectionVersion(Collection<java.util.concurrent.Future<Indexes>> collectionOfFutureIndexes) {
+        long version = 1L;
+
+        if (collectionOfFutureIndexes != null) {
+            for (java.util.concurrent.Future<Indexes> futureIndexes : collectionOfFutureIndexes) {
+                if ((futureIndexes != null) && futureIndexes.isDone() && !futureIndexes.isCancelled()) {
+                    try {
+                        Indexes indexes = futureIndexes.get();
+                        version = version * 31L + ((indexes == null) ? 0L : indexes.getVersion());
+                    } catch (Exception ignore) {
+                        // 忽略单个索引获取失败，保持其余索引版本参与计算
+                    }
+                }
+            }
+        }
+
+        return version;
+    }
 }

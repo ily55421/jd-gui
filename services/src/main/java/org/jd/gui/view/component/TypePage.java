@@ -30,7 +30,7 @@ import java.util.function.BiFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-public abstract class TypePage extends CustomLineNumbersPage implements UriGettable, UriOpenable, IndexesChangeListener, FocusedTypeGettable {
+public abstract class TypePage extends CustomLineNumbersPage implements UriGettable, UriOpenable, IndexesChangeListener, FocusedTypeGettable, org.jd.gui.api.feature.Disposable {
     protected API api;
     protected Container.Entry entry;
     protected Collection<Future<Indexes>> collectionOfFutureIndexes = Collections.emptyList();
@@ -39,6 +39,10 @@ public abstract class TypePage extends CustomLineNumbersPage implements UriGetta
     protected TreeMap<Integer, DeclarationData> typeDeclarations = new TreeMap<>();
     protected ArrayList<ReferenceData> references = new ArrayList<>();
     protected ArrayList<StringData> strings = new ArrayList<>();
+
+    protected volatile boolean disposed = false;
+    protected final java.util.concurrent.atomic.AtomicLong linkRequestVersion = new java.util.concurrent.atomic.AtomicLong();
+    protected volatile Future<?> linkFuture;
 
     public TypePage(API api, Container.Entry entry) {
         // Init attributes
@@ -334,67 +338,155 @@ public abstract class TypePage extends CustomLineNumbersPage implements UriGetta
     // --- IndexesChangeListener --- //
     @Override
     public void indexesChanged(Collection<Future<Indexes>> collectionOfFutureIndexes) {
-        // Update the list of containers
-        this.collectionOfFutureIndexes = collectionOfFutureIndexes;
-        // Refresh links
-        boolean refresh = false;
-
-        for (ReferenceData reference : references) {
-            String typeName = reference.typeName;
-            boolean enabled;
-
-            if (reference.name == null) {
-                enabled = false;
-
-                try {
-                    for (Future<Indexes> futureIndexes : collectionOfFutureIndexes) {
-                        if (futureIndexes.isDone()) {
-                            Map<String, Collection> index = futureIndexes.get().getIndex("typeDeclarations");
-                            if ((index != null) && (index.get(typeName) != null)) {
-                                enabled = true;
-                                break;
-                            }
-                        }
-                    }
-                } catch (Exception e) {
-                    assert ExceptionUtil.printStackTrace(e);
-                }
-            } else {
-                try {
-                    // Recursive search
-                    typeName = searchTypeHavingMember(typeName, reference.name, reference.descriptor, entry);
-                    if (typeName != null) {
-                        // Replace type with the real type having the referenced member
-                        reference.typeName = typeName;
-                        enabled = true;
-                    } else {
-                        enabled = false;
-                    }
-                } catch (Error e) {
-                    // Catch StackOverflowError or OutOfMemoryError
-                    assert ExceptionUtil.printStackTrace(e);
-                    enabled = false;
-                }
-            }
-
-            if (reference.enabled != enabled) {
-                reference.enabled = enabled;
-                refresh = true;
-            }
+        if (disposed) {
+            return;
         }
 
-        if (refresh) {
-            textArea.repaint();
+        final Collection<Future<Indexes>> futuresSnapshot = (collectionOfFutureIndexes == null)
+                ? Collections.<Future<Indexes>>emptyList()
+                : new ArrayList<>(collectionOfFutureIndexes);
+        // Update the list of containers
+        this.collectionOfFutureIndexes = futuresSnapshot;
+
+        final ArrayList<ReferenceData> referencesSnapshot = new ArrayList<>(references);
+        final long version = linkRequestVersion.incrementAndGet();
+        Future<?> previous = linkFuture;
+        linkFuture = null;
+        if (previous != null) {
+            previous.cancel(true);
+        }
+        if (referencesSnapshot.isEmpty()) {
+            return;
+        }
+
+        final Container.Entry anchorEntry = entry;
+        linkFuture = org.jd.gui.util.concurrent.TaskManager.getInstance().cpuExecutor().submit(() -> {
+            final ArrayList<LinkUpdate> updates = new ArrayList<>(referencesSnapshot.size());
+
+            for (ReferenceData reference : referencesSnapshot) {
+                if (Thread.currentThread().isInterrupted() || disposed || (version != linkRequestVersion.get())) {
+                    return;
+                }
+
+                String typeName = reference.typeName;
+                boolean enabled = false;
+                String resolvedTypeName = null;
+
+                if (reference.name == null) {
+                    enabled = containsTypeDeclaration(futuresSnapshot, typeName);
+                } else {
+                    try {
+                        resolvedTypeName = searchTypeHavingMember(typeName, reference.name, reference.descriptor,
+                                anchorEntry, futuresSnapshot, new HashSet<>(), 0);
+                        if (resolvedTypeName != null) {
+                            enabled = true;
+                        }
+                    } catch (Throwable e) {
+                        // Catch StackOverflowError or OutOfMemoryError
+                        assert ExceptionUtil.printStackTrace(e);
+                        enabled = false;
+                    }
+                }
+
+                updates.add(new LinkUpdate(reference, enabled, resolvedTypeName));
+            }
+
+            javax.swing.SwingUtilities.invokeLater(() -> {
+                if (disposed || (version != linkRequestVersion.get())) {
+                    return;
+                }
+                boolean refresh = false;
+
+                for (LinkUpdate update : updates) {
+                    ReferenceData reference = update.reference;
+                    if (update.resolvedTypeName != null) {
+                        reference.typeName = update.resolvedTypeName;
+                    }
+                    if (reference.enabled != update.enabled) {
+                        reference.enabled = update.enabled;
+                        refresh = true;
+                    }
+                }
+
+                if (refresh) {
+                    textArea.repaint();
+                }
+            });
+        });
+    }
+
+    @Override
+    public void dispose() {
+        disposed = true;
+        linkRequestVersion.incrementAndGet();
+        Future<?> future = linkFuture;
+        linkFuture = null;
+        if (future != null) {
+            future.cancel(true);
+        }
+    }
+
+    /**
+     * 一次性把后台计算好的页面数据应用到 Swing 组件（必须在 EDT 调用）。
+     */
+    protected void applyTypePageData(TypePageData data) {
+        clearHyperlinks();
+        hyperlinks.putAll(data.hyperlinks);
+        declarations.clear();
+        declarations.putAll(data.declarations);
+        typeDeclarations.clear();
+        typeDeclarations.putAll(data.typeDeclarations);
+        references.clear();
+        references.addAll(data.references);
+        strings.clear();
+        strings.addAll(data.strings);
+        setLineNumberMap(data.lineNumberMap, data.maxLineNumber);
+    }
+
+    protected static class LinkUpdate {
+        final ReferenceData reference;
+        final boolean enabled;
+        final String resolvedTypeName;
+
+        LinkUpdate(ReferenceData reference, boolean enabled, String resolvedTypeName) {
+            this.reference = reference;
+            this.enabled = enabled;
+            this.resolvedTypeName = resolvedTypeName;
         }
     }
 
     @SuppressWarnings("unchecked")
-    protected String searchTypeHavingMember(String typeName, String name, String descriptor, Container.Entry entry) {
+    protected boolean containsTypeDeclaration(Collection<Future<Indexes>> futures, String typeName) {
+        try {
+            for (Future<Indexes> futureIndexes : futures) {
+                if (futureIndexes.isDone() && !futureIndexes.isCancelled()) {
+                    Map<String, Collection> index = futureIndexes.get().getIndex("typeDeclarations");
+                    if ((index != null) && (index.get(typeName) != null)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            assert ExceptionUtil.printStackTrace(e);
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    protected String searchTypeHavingMember(String typeName, String name, String descriptor, Container.Entry anchorEntry,
+            Collection<Future<Indexes>> futures, Set<String> visited, int depth) {
+        if ((typeName == null) || typeName.isEmpty() || (depth > 32) || !visited.add(typeName)) {
+            return null;
+        }
+        if (Thread.currentThread().isInterrupted()) {
+            return null;
+        }
+
         ArrayList<Container.Entry> entries = new ArrayList<>();
 
         try {
-            for (Future<Indexes> futureIndexes : collectionOfFutureIndexes) {
-                if (futureIndexes.isDone()) {
+            for (Future<Indexes> futureIndexes : futures) {
+                if (futureIndexes.isDone() && !futureIndexes.isCancelled()) {
                     Map<String, Collection> index = futureIndexes.get().getIndex("typeDeclarations");
                     if (index != null) {
                         Collection<Container.Entry> collection = index.get(typeName);
@@ -408,32 +500,41 @@ public abstract class TypePage extends CustomLineNumbersPage implements UriGetta
             assert ExceptionUtil.printStackTrace(e);
         }
 
-        String rootUri = entry.getContainer().getRoot().getUri().toString();
+        if (entries.isEmpty()) {
+            return null;
+        }
+
+        String rootUri = (anchorEntry == null) ? null : anchorEntry.getContainer().getRoot().getUri().toString();
         ArrayList<Container.Entry> sameContainerEntries = new ArrayList<>();
 
-        for (Container.Entry e : entries) {
-            if (e.getUri().toString().startsWith(rootUri)) {
-                sameContainerEntries.add(e);
+        if (rootUri != null) {
+            for (Container.Entry e : entries) {
+                if (e.getUri().toString().startsWith(rootUri)) {
+                    sameContainerEntries.add(e);
+                }
             }
         }
 
-        if (sameContainerEntries.size() > 0) {
-            return searchTypeHavingMember(typeName, name, descriptor, sameContainerEntries);
-        } else {
-            return searchTypeHavingMember(typeName, name, descriptor, entries);
-        }
-    }
+        List<Container.Entry> targets = sameContainerEntries.isEmpty() ? entries : sameContainerEntries;
 
-    protected String searchTypeHavingMember(String typeName, String name, String descriptor, List<Container.Entry> entries) {
-        for (Container.Entry entry : entries) {
-            Type type = api.getTypeFactory(entry).make(api, entry, typeName);
+        for (Container.Entry target : targets) {
+            if (Thread.currentThread().isInterrupted()) {
+                return null;
+            }
+            Type type;
+            try {
+                org.jd.gui.spi.TypeFactory typeFactory = api.getTypeFactory(target);
+                type = (typeFactory == null) ? null : typeFactory.make(api, target, typeName);
+            } catch (Exception e) {
+                assert ExceptionUtil.printStackTrace(e);
+                continue;
+            }
 
             if (type != null) {
-                if (descriptor.indexOf('(') == -1) {
+                if ((descriptor != null) && (descriptor.indexOf('(') == -1)) {
                     // Search a field
                     for (Type.Field field : type.getFields()) {
                         if (field.getName().equals(name) && DescriptorMatcher.matchFieldDescriptors(field.getDescriptor(), descriptor)) {
-                            // Field found
                             return typeName;
                         }
                     }
@@ -441,14 +542,13 @@ public abstract class TypePage extends CustomLineNumbersPage implements UriGetta
                     // Search a method
                     for (Type.Method method : type.getMethods()) {
                         if (method.getName().equals(name) && DescriptorMatcher.matchMethodDescriptors(method.getDescriptor(), descriptor)) {
-                            // Method found
                             return typeName;
                         }
                     }
                 }
 
                 // Not found -> Search in super type
-                String typeOwnerName = searchTypeHavingMember(type.getSuperName(), name, descriptor, entry);
+                String typeOwnerName = searchTypeHavingMember(type.getSuperName(), name, descriptor, target, futures, visited, depth + 1);
                 if (typeOwnerName != null) {
                     return typeOwnerName;
                 }

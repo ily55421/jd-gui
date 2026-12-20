@@ -18,6 +18,28 @@ import java.util.Map;
 import java.util.concurrent.Future;
 
 public class IndexesUtil {
+    public static long getVersion(Indexes indexes) {
+        return (indexes == null) ? 0L : indexes.getVersion();
+    }
+
+    public static long collectionVersion(Collection<Future<Indexes>> collectionOfFutureIndexes) {
+        long version = 1L;
+
+        if (collectionOfFutureIndexes != null) {
+            for (Future<Indexes> futureIndexes : collectionOfFutureIndexes) {
+                if ((futureIndexes != null) && futureIndexes.isDone() && !futureIndexes.isCancelled()) {
+                    try {
+                        version = version * 31L + getVersion(futureIndexes.get());
+                    } catch (Exception e) {
+                        assert ExceptionUtil.printStackTrace(e);
+                    }
+                }
+            }
+        }
+
+        return version;
+    }
+
     public static boolean containsInternalTypeName(Collection<Future<Indexes>> collectionOfFutureIndexes, String internalTypeName) {
         return contains(collectionOfFutureIndexes, "typeDeclarations", internalTypeName);
     }

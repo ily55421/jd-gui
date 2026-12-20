@@ -32,8 +32,8 @@ public class JavaFileTypeFactoryProvider extends AbstractTypeFactoryProvider {
         ANTLRJavaParser.parse(new ANTLRInputStream("class EarlyLoading{}"), new Listener(null));
     }
 
-    // Create cache
-    protected Cache<URI, Listener> cache = new Cache<>();
+    // Create cache (线程安全、有容量上限)
+    protected Cache<URI, Listener> cache = new Cache<>(128);
 
     @Override public String[] getSelectors() { return appendSelectors("*:file:*.java"); }
 

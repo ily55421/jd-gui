@@ -31,8 +31,8 @@ public class MavenOrgSourceLoaderProvider implements SourceLoader {
     protected static final String MAVENORG_LOAD_URL_PREFIX = "https://search.maven.org/classic/remotecontent?filepath=";
     protected static final String MAVENORG_LOAD_URL_SUFFIX = "-sources.jar";
 
-    protected HashSet<Container.Entry> failed = new HashSet<>();
-    protected HashMap<Container.Entry, File> cache = new HashMap<>();
+    protected Set<Container.Entry> failed = Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<Container.Entry, Boolean>());
+    protected Map<Container.Entry, File> cache = new java.util.concurrent.ConcurrentHashMap<>();
 
     @Override
     public String getSource(API api, Container.Entry entry) {

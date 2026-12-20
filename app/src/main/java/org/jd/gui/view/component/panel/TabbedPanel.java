@@ -213,8 +213,21 @@ public class TabbedPanel<T extends JComponent & UriGettable> extends JPanel impl
 
 
     // --- Popup menu actions --- //
+    protected static void disposeComponent(Component component) {
+        if (component instanceof org.jd.gui.api.feature.Disposable) {
+            try {
+                ((org.jd.gui.api.feature.Disposable)component).dispose();
+            } catch (Exception e) {
+                assert org.jd.gui.util.exception.ExceptionUtil.printStackTrace(e);
+            }
+        }
+    }
+
     public void removeComponent(Component component) {
-        tabbedPane.remove(component);
+        if (component != null) {
+            disposeComponent(component);
+            tabbedPane.remove(component);
+        }
         if (tabbedPane.getTabCount() == 0) {
             cardLayout.show(this, "panel");
         }
@@ -225,6 +238,7 @@ public class TabbedPanel<T extends JComponent & UriGettable> extends JPanel impl
         while (i-- > 0) {
             Component c = tabbedPane.getComponentAt(i);
             if (c != component) {
+                disposeComponent(c);
                 tabbedPane.remove(i);
             }
         }
@@ -234,6 +248,10 @@ public class TabbedPanel<T extends JComponent & UriGettable> extends JPanel impl
     }
 
     protected void removeAllComponents() {
+        int i = tabbedPane.getTabCount();
+        while (i-- > 0) {
+            disposeComponent(tabbedPane.getComponentAt(i));
+        }
         tabbedPane.removeAll();
         if (tabbedPane.getTabCount() == 0) {
             cardLayout.show(this, "panel");

@@ -16,6 +16,7 @@ import org.jd.gui.model.container.DelegatingFilterContainer;
 import org.jd.gui.spi.TreeNodeFactory;
 import org.jd.gui.util.function.TriConsumer;
 import org.jd.gui.util.swing.SwingUtil;
+import org.jd.gui.util.swing.UiTokens;
 import org.jd.gui.view.component.Tree;
 import org.jd.gui.view.renderer.TreeNodeRenderer;
 
@@ -61,6 +62,7 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
     protected JCheckBox searchInConstantPoolsCheckBoxDeclarations;
     protected JCheckBox searchInConstantPoolsCheckBoxReferences;
     protected Tree searchInConstantPoolsTree;
+    protected Runnable hiddenCallback;
 
     @SuppressWarnings("unchecked")
     public SearchInConstantPoolsView(
@@ -71,9 +73,10 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
         // Build GUI
         SwingUtil.invokeLater(() -> {
             searchInConstantPoolsDialog = new JDialog(mainFrame, "Search", false);
+            searchInConstantPoolsDialog.setResizable(true);
 
             JPanel panel = new JPanel();
-            panel.setBorder(BorderFactory.createEmptyBorder(15, 15, 15, 15));
+            panel.setBorder(UiTokens.dialogBorder());
             panel.setLayout(new BorderLayout());
             searchInConstantPoolsDialog.add(panel);
 
@@ -85,7 +88,7 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
             hbox.add(Box.createHorizontalGlue());
             vbox.add(hbox);
 
-            vbox.add(Box.createVerticalStrut(10));
+            vbox.add(Box.createVerticalStrut(UiTokens.SPACE_SM));
 
             // Text field
             vbox.add(searchInConstantPoolsEnterTextField = new JTextField(30));
@@ -123,7 +126,7 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
                 protected void call() { changedPatternCallback.accept(searchInConstantPoolsEnterTextField.getText(), getFlags()); }
             });
 
-            vbox.add(Box.createVerticalStrut(10));
+            vbox.add(Box.createVerticalStrut(UiTokens.SPACE_SM));
 
             hbox = Box.createHorizontalBox();
             vbox.add(hbox);
@@ -181,14 +184,14 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
             searchInConstantPoolsCheckBoxReferences.addItemListener(checkBoxListener);
             subhbox.add(subsubpanel);
 
-            vbox.add(Box.createVerticalStrut(10));
+            vbox.add(Box.createVerticalStrut(UiTokens.SPACE_SM));
 
             hbox = Box.createHorizontalBox();
             hbox.add(searchInConstantPoolsLabel = new JLabel("Matching types:"));
             hbox.add(Box.createHorizontalGlue());
             vbox.add(hbox);
 
-            vbox.add(Box.createVerticalStrut(10));
+            vbox.add(Box.createVerticalStrut(UiTokens.SPACE_SM));
             panel.add(vbox, BorderLayout.NORTH);
 
             JScrollPane scrollPane = new JScrollPane(searchInConstantPoolsTree = new Tree());
@@ -231,13 +234,14 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
                 }
                 @Override public void treeCollapsed(TreeExpansionEvent e) {}
             });
-            scrollPane.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
-            scrollPane.setPreferredSize(new Dimension(400, 150));
+            // 长包名/字符串可横向滚动查看
+            scrollPane.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED);
+            scrollPane.setPreferredSize(new Dimension(600, 280));
             panel.add(scrollPane, BorderLayout.CENTER);
 
             vbox = Box.createVerticalBox();
 
-            vbox.add(Box.createVerticalStrut(25));
+            vbox.add(Box.createVerticalStrut(UiTokens.SPACE_MD));
 
             hbox = Box.createHorizontalBox();
             hbox.add(Box.createHorizontalGlue());
@@ -253,7 +257,7 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
                 }
             };
             searchInConstantPoolsOpenButton.addActionListener(searchInConstantPoolsOpenActionListener);
-            hbox.add(Box.createHorizontalStrut(5));
+            hbox.add(Box.createHorizontalStrut(UiTokens.SPACE_XS));
             JButton searchInConstantPoolsCancelButton = new JButton("Cancel");
             hbox.add(searchInConstantPoolsCancelButton);
             Action searchInConstantPoolsCancelActionListener = new AbstractAction() {
@@ -271,7 +275,14 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
             rootPane.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT).put(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), "SearchInConstantPoolsView.cancel");
             rootPane.getActionMap().put("SearchInConstantPoolsView.cancel", searchInConstantPoolsCancelActionListener);
 
-            searchInConstantPoolsDialog.setMinimumSize(searchInConstantPoolsDialog.getSize());
+            // 对话框关闭时通知控制器取消后台搜索
+            searchInConstantPoolsDialog.addComponentListener(new ComponentAdapter() {
+                @Override public void componentHidden(ComponentEvent e) {
+                    if (hiddenCallback != null) {
+                        hiddenCallback.run();
+                    }
+                }
+            });
 
             searchInConstantPoolsEnterTextField.addFocusListener(new FocusAdapter() {
                 @Override public void focusGained(FocusEvent e) {
@@ -286,9 +297,9 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
                 }
             });
 
-            // Prepare to display
+            // Prepare to display：先 pack() 再设置最小尺寸
             searchInConstantPoolsDialog.pack();
-            searchInConstantPoolsDialog.setLocationRelativeTo(searchInConstantPoolsDialog.getParent());
+            SwingUtil.applyMinimumSizeAfterPack(searchInConstantPoolsDialog, mainFrame, UiTokens.DIALOG_MIN_WIDTH, UiTokens.DIALOG_MIN_HEIGHT);
         });
     }
 
@@ -322,6 +333,10 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
                 }
             }
         }
+    }
+
+    public void setHiddenCallback(Runnable hiddenCallback) {
+        this.hiddenCallback = hiddenCallback;
     }
 
     public void show() {
@@ -361,7 +376,12 @@ public class SearchInConstantPoolsView<T extends DefaultMutableTreeNode & Contai
     }
 
     public void showWaitCursor() {
-        SwingUtil.invokeLater(() -> searchInConstantPoolsDialog.setCursor(Cursor.getPredefinedCursor(Cursor.WAIT_CURSOR)));
+        SwingUtil.invokeLater(() -> {
+            searchInConstantPoolsDialog.setCursor(Cursor.getPredefinedCursor(Cursor.WAIT_CURSOR));
+            if (((javax.swing.tree.DefaultMutableTreeNode)searchInConstantPoolsTree.getModel().getRoot()).getChildCount() == 0) {
+                searchInConstantPoolsLabel.setText("Searching entries...");
+            }
+        });
     }
 
     public void hideWaitCursor() {

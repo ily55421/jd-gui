@@ -29,8 +29,11 @@ public class DirectoryIndexerProvider extends AbstractIndexerProvider {
     }
 
     public void index(API api, Container.Entry entry, Indexes indexes, int depth) {
-        if (depth-- > 0) {
+        if ((depth-- > 0) && !Thread.currentThread().isInterrupted()) {
             for (Container.Entry e : entry.getChildren()) {
+                if (Thread.currentThread().isInterrupted()) {
+                    return;
+                }
                 if (e.isDirectory()) {
                     index(api, e, indexes, depth);
                 } else {

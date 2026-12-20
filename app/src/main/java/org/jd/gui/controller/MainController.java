@@ -69,7 +69,7 @@ public class MainController implements API {
 
     protected History history = new History();
     protected JComponent currentPage = null;
-    protected ScheduledExecutorService executor = Executors.newScheduledThreadPool(2);
+    protected ScheduledExecutorService executor = org.jd.gui.util.concurrent.TaskManager.getInstance().searchExecutor();
     protected ArrayList<IndexesChangeListener> containerChangeListeners = new ArrayList<>();
 
     @SuppressWarnings("unchecked")
@@ -89,7 +89,7 @@ public class MainController implements API {
                 e -> onClose(),
                 e -> onSaveSource(),
                 e -> onSaveAllSources(),
-                e -> System.exit(0),
+                e -> onExit(),
                 e -> onCopy(),
                 e -> onPaste(),
                 e -> onSelectAll(),
@@ -111,7 +111,8 @@ public class MainController implements API {
                 e -> onAbout(),
                 () -> panelClosed(),
                 page -> onCurrentPageChanged((JComponent)page),
-                file -> openFile((File)file));
+                file -> openFile((File)file),
+                e -> onResetWindowLayout());
         });
 	}
 
@@ -119,8 +120,18 @@ public class MainController implements API {
     @SuppressWarnings("unchecked")
 	public void show(List<File> files) {
         SwingUtil.invokeLater(() -> {
+            Point location = configuration.getMainWindowLocation();
+            Dimension size = configuration.getMainWindowSize();
+            Rectangle saved = ((location != null) && (size != null)) ? new Rectangle(location, size) : null;
+            Rectangle bounds = org.jd.gui.util.swing.WindowGeometry.normalizeWindowBounds(
+                saved,
+                org.jd.gui.util.swing.WindowGeometry.getAvailableScreenBounds(),
+                org.jd.gui.Constants.DEFAULT_WIDTH, org.jd.gui.Constants.DEFAULT_HEIGHT,
+                org.jd.gui.Constants.MINIMAL_WIDTH, org.jd.gui.Constants.MINIMAL_HEIGHT);
+            configuration.setMainWindowLocation(bounds.getLocation());
+            configuration.setMainWindowSize(bounds.getSize());
             // Show main frame
-            mainView.show(configuration.getMainWindowLocation(), configuration.getMainWindowSize(), configuration.isMainWindowMaximize());
+            mainView.show(bounds.getLocation(), bounds.getSize(), configuration.isMainWindowMaximize());
             if (!files.isEmpty()) {
                 openFiles(files);
             }
@@ -231,12 +242,20 @@ public class MainController implements API {
         }
     }
 
-    protected void save(File selectedFile) {
-        try (OutputStream os = new FileOutputStream(selectedFile)) {
-            ((ContentSavable)currentPage).save(this, os);
-        } catch (IOException e) {
-            assert ExceptionUtil.printStackTrace(e);
-        }
+    protected void save(final File selectedFile) {
+        final ContentSavable page = (ContentSavable)currentPage;
+        mainView.setStatus("Saving " + selectedFile.getName() + "...", false);
+        org.jd.gui.util.concurrent.TaskManager.getInstance().ioExecutor().execute(() -> {
+            try (OutputStream os = new FileOutputStream(selectedFile)) {
+                page.save(this, os);
+                String message = "Saved " + selectedFile.getAbsolutePath();
+                SwingUtilities.invokeLater(() -> mainView.setStatus(message, false));
+            } catch (Throwable e) {
+                assert ExceptionUtil.printStackTrace(e);
+                String message = "Save failed: " + e.getMessage();
+                SwingUtilities.invokeLater(() -> mainView.setStatus(message, true));
+            }
+        });
     }
 
     protected void onSaveAllSources() {
@@ -260,10 +279,10 @@ public class MainController implements API {
                         String message = "The file '" + selectedFile.getAbsolutePath() + "' already isContainsIn.\n Do you want to replace the existing file?";
 
                         if (JOptionPane.showConfirmDialog(mainFrame, message, title, JOptionPane.YES_NO_OPTION) == JOptionPane.YES_OPTION) {
-                            saveAllSourcesController.show(executor, sourcesSavable, selectedFile);
+                            saveAllSourcesController.show(org.jd.gui.util.concurrent.TaskManager.getInstance().exportExecutor(), sourcesSavable, selectedFile);
                         }
                     } else {
-                        saveAllSourcesController.show(executor, sourcesSavable, selectedFile);
+                        saveAllSourcesController.show(org.jd.gui.util.concurrent.TaskManager.getInstance().exportExecutor(), sourcesSavable, selectedFile);
                     }
                 }
             }
@@ -393,6 +412,25 @@ public class MainController implements API {
         });
     }
 
+    protected void onResetWindowLayout() {
+        Rectangle bounds = org.jd.gui.util.swing.WindowGeometry.createDefaultWindowBounds(
+                org.jd.gui.Constants.DEFAULT_WIDTH, org.jd.gui.Constants.DEFAULT_HEIGHT);
+        JFrame mainFrame = mainView.getMainFrame();
+        if (mainFrame != null) {
+            mainFrame.setExtendedState(JFrame.NORMAL);
+            mainFrame.setBounds(bounds);
+        }
+        configuration.setMainWindowLocation(bounds.getLocation());
+        configuration.setMainWindowSize(bounds.getSize());
+        configuration.setMainWindowMaximize(false);
+        Map<String, String> preferences = configuration.getPreferences();
+        if (preferences != null) {
+            preferences.put("MainWindow.treeDividerLocation", String.valueOf(org.jd.gui.Constants.DEFAULT_TREE_DIVIDER_WIDTH));
+        }
+        mainView.resetWindowLayout();
+        mainView.setStatus("Window layout reset", false);
+    }
+
     protected void onAbout() {
         aboutController.show();
     }
@@ -419,12 +457,12 @@ public class MainController implements API {
     protected void checkIndexesChange(JComponent page) {
         if (page instanceof IndexesChangeListener) {
             Collection<Future<Indexes>> collectionOfFutureIndexes = getCollectionOfFutureIndexes();
-            Integer currentHashcode = Integer.valueOf(collectionOfFutureIndexes.hashCode());
-            Integer lastHashcode = (Integer)page.getClientProperty("collectionOfFutureIndexes-hashCode");
+            Long currentVersion = Long.valueOf(Indexes.collectionVersion(collectionOfFutureIndexes));
+            Long lastVersion = (Long)page.getClientProperty("collectionOfFutureIndexes-version");
 
-            if (!currentHashcode.equals(lastHashcode)) {
+            if (!currentVersion.equals(lastVersion)) {
                 ((IndexesChangeListener)page).indexesChanged(collectionOfFutureIndexes);
-                page.putClientProperty("collectionOfFutureIndexes-hashCode", currentHashcode);
+                page.putClientProperty("collectionOfFutureIndexes-version", currentVersion);
             }
         }
     }
@@ -545,6 +583,33 @@ public class MainController implements API {
         });
     }
 
+    protected volatile boolean disposed = false;
+
+    protected void onExit() {
+        dispose();
+        System.exit(0);
+    }
+
+    public void dispose() {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+
+        if (mainView != null) {
+            mainView.dispose();
+        }
+        if (openTypeController != null) {
+            openTypeController.dispose();
+        }
+        if (openTypeHierarchyController != null) {
+            openTypeHierarchyController.dispose();
+        }
+        if (searchInConstantPoolsController != null) {
+            searchInConstantPoolsController.dispose();
+        }
+    }
+
     // --- API --- //
     @Override
     @SuppressWarnings("unchecked")
@@ -605,10 +670,13 @@ public class MainController implements API {
         mainView.addMainPanel(title, icon, tip, component);
 
         if (component instanceof ContentIndexable) {
-            Future<Indexes> futureIndexes = executor.submit(() -> {
+            Future<Indexes> futureIndexes = org.jd.gui.util.concurrent.TaskManager.getInstance().indexExecutor().submit(() -> {
                 Indexes indexes = ((ContentIndexable)component).index(this);
 
                 SwingUtil.invokeLater(() -> {
+                    if (Boolean.TRUE.equals(component.getClientProperty("disposed"))) {
+                        return;
+                    }
                     // Fire 'indexesChanged' event
                     Collection<Future<Indexes>> collectionOfFutureIndexes = getCollectionOfFutureIndexes();
                     for (IndexesChangeListener listener : containerChangeListeners) {
@@ -688,7 +756,7 @@ public class MainController implements API {
 
     @Override
     public void loadSource(Container.Entry entry, LoadSourceListener listener) {
-        executor.execute(() -> {
+        org.jd.gui.util.concurrent.TaskManager.getInstance().ioExecutor().execute(() -> {
             String source = sourceLoaderService.loadSource(this, entry);
 
             if ((source != null) && !source.isEmpty()) {

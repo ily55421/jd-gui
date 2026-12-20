@@ -31,11 +31,13 @@ import java.util.Collection;
 import java.util.Enumeration;
 import java.util.Map;
 
-public class TreeTabbedPanel<T extends DefaultMutableTreeNode & ContainerEntryGettable & UriGettable> extends JPanel implements UriGettable, UriOpenable, PageChangeable, PageClosable, PreferencesChangeListener {
+public class TreeTabbedPanel<T extends DefaultMutableTreeNode & ContainerEntryGettable & UriGettable> extends JPanel implements UriGettable, UriOpenable, PageChangeable, PageClosable, PreferencesChangeListener, Disposable {
     protected API api;
     protected URI uri;
     protected Tree tree;
     protected TabbedPanel tabbedPanel;
+    protected JSplitPane splitter;
+    public static final String DIVIDER_LOCATION_KEY = "MainWindow.treeDividerLocation";
     protected ArrayList<PageChangeListener> pageChangedListeners = new ArrayList<>();
     // Flags to prevent the event cascades
     protected boolean updateTreeMenuEnabled = true;
@@ -110,10 +112,45 @@ public class TreeTabbedPanel<T extends DefaultMutableTreeNode & ContainerEntryGe
 
         setLayout(new BorderLayout());
 
-        JSplitPane splitter = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, new JScrollPane(tree), tabbedPanel);
+        splitter = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, new JScrollPane(tree), tabbedPanel);
         splitter.setResizeWeight(0.2);
+        splitter.setDividerLocation(getInitialDividerLocation());
+        splitter.addPropertyChangeListener(JSplitPane.DIVIDER_LOCATION_PROPERTY, evt -> {
+            Object value = evt.getNewValue();
+            if ((value instanceof Integer) && ((Integer)value > 0)) {
+                Map<String, String> preferences = api.getPreferences();
+                if (preferences != null) {
+                    preferences.put(DIVIDER_LOCATION_KEY, String.valueOf(value));
+                }
+            }
+        });
 
         add(splitter, BorderLayout.CENTER);
+    }
+
+    public int getInitialDividerLocation() {
+        int location = org.jd.gui.util.swing.UiTokens.TREE_DEFAULT_WIDTH;
+        Map<String, String> preferences = api.getPreferences();
+        if (preferences != null) {
+            String value = preferences.get(DIVIDER_LOCATION_KEY);
+            if (value != null) {
+                try {
+                    location = Integer.parseInt(value);
+                } catch (NumberFormatException ignore) {
+                }
+            }
+        }
+        return Math.max(org.jd.gui.util.swing.UiTokens.TREE_MIN_WIDTH, location);
+    }
+
+    public void resetDividerLocation() {
+        Map<String, String> preferences = api.getPreferences();
+        if (preferences != null) {
+            preferences.put(DIVIDER_LOCATION_KEY, String.valueOf(org.jd.gui.util.swing.UiTokens.TREE_DEFAULT_WIDTH));
+        }
+        if (splitter != null) {
+            splitter.setDividerLocation(org.jd.gui.util.swing.UiTokens.TREE_DEFAULT_WIDTH);
+        }
     }
 
     protected static int createHashCode(Enumeration enumeration) {
@@ -335,5 +372,22 @@ public class TreeTabbedPanel<T extends DefaultMutableTreeNode & ContainerEntryGe
     @SuppressWarnings("unchecked")
     public void preferencesChanged(Map<String, String> preferences) {
         tabbedPanel.preferencesChanged(preferences);
+    }
+
+    @Override
+    public void dispose() {
+        int count = tabbedPanel.getTabbedPane().getTabCount();
+        for (int i = 0; i < count; i++) {
+            Component component = tabbedPanel.getTabbedPane().getComponentAt(i);
+            if (component instanceof Disposable) {
+                try {
+                    ((Disposable)component).dispose();
+                } catch (Exception e) {
+                    assert ExceptionUtil.printStackTrace(e);
+                }
+            }
+        }
+        tabbedPanel.getTabbedPane().removeAll();
+        tree.setModel(new DefaultTreeModel(new DefaultMutableTreeNode()));
     }
 }

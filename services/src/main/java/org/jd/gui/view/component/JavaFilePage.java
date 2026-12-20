@@ -16,32 +16,120 @@ import org.antlr.v4.runtime.tree.TerminalNode;
 import org.fife.ui.rsyntaxtextarea.SyntaxConstants;
 import org.jd.gui.api.API;
 import org.jd.gui.api.model.Container;
+import org.jd.gui.util.concurrent.TaskManager;
+import org.jd.gui.util.exception.ExceptionUtil;
 import org.jd.gui.util.io.TextReader;
 import org.jd.gui.util.parser.antlr.ANTLRJavaParser;
 import org.jd.gui.util.parser.antlr.AbstractJavaListener;
 import org.jd.gui.util.parser.antlr.JavaParser;
 
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
+import javax.swing.SwingUtilities;
+import java.util.*;
+import java.util.concurrent.Future;
 
 public class JavaFilePage extends TypePage {
+    protected volatile long analyzeVersion = 0L;
+    protected volatile Future<?> analyzeFuture;
 
     public JavaFilePage(API api, Container.Entry entry) {
         super(api, entry);
-        // Load content file
-        String text = TextReader.getText(entry.getInputStream()).replace("\r\n", "\n").replace('\r', '\n');
-        // Parse
-        DeclarationListener declarationListener = new DeclarationListener(entry);
-        ReferenceListener referenceListener = new ReferenceListener(entry);
+        setText("// Parsing...");
+        analyze();
+    }
 
-        ANTLRJavaParser.parse(new ANTLRInputStream(text), declarationListener);
-        referenceListener.init(declarationListener);
-        ANTLRJavaParser.parse(new ANTLRInputStream(text), referenceListener);
-        // Display
-        setText(text);
-        initLineNumbers();
+    protected void analyze() {
+        final long version = ++analyzeVersion;
+        Future<?> previous = analyzeFuture;
+        analyzeFuture = null;
+        if (previous != null) {
+            previous.cancel(true);
+        }
+        final Container.Entry targetEntry = entry;
+
+        if (disposed) {
+            return;
+        }
+
+        analyzeFuture = TaskManager.getInstance().cpuExecutor().submit(() -> {
+            TypePageData data = computeAnalysis(targetEntry);
+
+            if (Thread.currentThread().isInterrupted() || disposed || version != analyzeVersion) {
+                return;
+            }
+
+            SwingUtilities.invokeLater(() -> applyAnalysis(version, data));
+        });
+    }
+
+    /**
+     * 后台纯计算：读取文本 + 一次 ANTLR parse tree 构建 + 两次 walk 复用同一棵树。
+     */
+    protected TypePageData computeAnalysis(Container.Entry targetEntry) {
+        return analyzeSource(targetEntry);
+    }
+
+    public static TypePageData analyzeSource(Container.Entry targetEntry) {
+        TypePageData data = new TypePageData();
+
+        try {
+            // Load content file
+            String text = TextReader.getText(targetEntry.getInputStream()).replace("\r\n", "\n").replace('\r', '\n');
+
+            // Parse once, reuse the same parse tree for declaration and reference listeners
+            DeclarationListener declarationListener = new DeclarationListener(targetEntry);
+            ParseTree tree = ANTLRJavaParser.parseTree(new ANTLRInputStream(text));
+
+            if (tree != null) {
+                ANTLRJavaParser.walk(tree, declarationListener);
+
+                ReferenceListener referenceListener = new ReferenceListener(targetEntry);
+                referenceListener.init(declarationListener);
+                ANTLRJavaParser.walk(tree, referenceListener);
+
+                data.declarations = declarationListener.declarations;
+                data.typeDeclarations = declarationListener.typeDeclarations;
+                data.references = referenceListener.references;
+                data.hyperlinks = referenceListener.hyperlinks;
+                data.strings = referenceListener.strings;
+            }
+
+            data.text = text;
+            TypePageData.initLineNumbersFromText(text, data);
+        } catch (Throwable t) {
+            assert ExceptionUtil.printStackTrace(t);
+            data = new TypePageData();
+            data.text = "// INTERNAL ERROR //";
+            data.lineNumbersEnabled = true;
+            data.maxLineNumber = 1;
+        }
+
+        return data;
+    }
+
+    protected void applyAnalysis(long version, TypePageData data) {
+        if (disposed || version != analyzeVersion || data == null) {
+            return;
+        }
+
+        applyTypePageData(data);
+        setText(data.text);
+        revalidate();
+        repaint();
+
+        if ((collectionOfFutureIndexes != null) && !collectionOfFutureIndexes.isEmpty()) {
+            indexesChanged(collectionOfFutureIndexes);
+        }
+    }
+
+    @Override
+    public void dispose() {
+        analyzeVersion++;
+        Future<?> future = analyzeFuture;
+        analyzeFuture = null;
+        if (future != null) {
+            future.cancel(true);
+        }
+        super.dispose();
     }
 
     public String getSyntaxStyle() { return SyntaxConstants.SYNTAX_STYLE_JAVA; }
@@ -53,7 +141,9 @@ public class JavaFilePage extends TypePage {
         return path.substring(index+1);
     }
 
-    public class DeclarationListener extends AbstractJavaListener {
+    public static class DeclarationListener extends AbstractJavaListener {
+        public HashMap<String, TypePage.DeclarationData> declarations = new HashMap<>();
+        public TreeMap<Integer, TypePage.DeclarationData> typeDeclarations = new TreeMap<>();
         protected StringBuilder sbTypeDeclaration = new StringBuilder();
         protected String currentInternalTypeName;
 
@@ -227,7 +317,11 @@ public class JavaFilePage extends TypePage {
         }
     }
 
-    public class ReferenceListener extends AbstractJavaListener {
+    public static class ReferenceListener extends AbstractJavaListener {
+        protected Map<String, TypePage.DeclarationData> declarations = Collections.emptyMap();
+        protected TreeMap<Integer, HyperlinkData> hyperlinks = new TreeMap<>();
+        protected ArrayList<TypePage.ReferenceData> references = new ArrayList<>();
+        protected ArrayList<TypePage.StringData> strings = new ArrayList<>();
         protected StringBuilder sbTypeDeclaration = new StringBuilder();
         protected HashMap<String, TypePage.ReferenceData> referencesCache = new HashMap<>();
         protected String currentInternalTypeName;
@@ -237,6 +331,11 @@ public class JavaFilePage extends TypePage {
 
         public void init(DeclarationListener declarationListener) {
             this.nameToInternalTypeName.putAll(declarationListener.getNameToInternalTypeName());
+            this.declarations = declarationListener.declarations;
+        }
+
+        protected void addHyperlink(HyperlinkData hyperlinkData) {
+            hyperlinks.put(hyperlinkData.startPosition, hyperlinkData);
         }
 
         // --- Add declarations --- //
@@ -482,7 +581,7 @@ public class JavaFilePage extends TypePage {
                                         addHyperlink(new TypePage.HyperlinkReferenceData(position, 4, newReferenceData(currentInternalTypeName, "<init>", methodDescriptor, currentInternalTypeName)));
                                         break;
                                     case JavaParser.SUPER:
-                                        DeclarationData data = declarations.get(currentInternalTypeName);
+                                        TypePage.DeclarationData data = declarations.get(currentInternalTypeName);
 
                                         if (data instanceof TypeDeclarationData) {
                                             position = symbol.getStartIndex();
@@ -600,7 +699,7 @@ public class JavaFilePage extends TypePage {
                                 case JavaParser.THIS:
                                     return currentInternalTypeName;
                                 case JavaParser.SUPER:
-                                    DeclarationData data = declarations.get(currentInternalTypeName);
+                                    TypePage.DeclarationData data = declarations.get(currentInternalTypeName);
 
                                     if (data instanceof TypeDeclarationData) {
                                         return ((TypeDeclarationData)data).superTypeName;
@@ -620,7 +719,7 @@ public class JavaFilePage extends TypePage {
             String prefix = internalTypeName + '-' + name + '-';
             int length = prefix.length();
 
-            for (Map.Entry<String, DeclarationData> entry : declarations.entrySet()) {
+            for (Map.Entry<String, TypePage.DeclarationData> entry : declarations.entrySet()) {
                 if (entry.getKey().startsWith(prefix) && (entry.getKey().charAt(length) != '(')) {
                     return entry.getValue().typeName;
                 }
@@ -643,7 +742,7 @@ public class JavaFilePage extends TypePage {
         public String searchInternalTypeNameForThisMethodName(String internalTypeName, String name) {
             String prefix = internalTypeName + '-' + name + "-(";
 
-            for (Map.Entry<String, DeclarationData> entry : declarations.entrySet()) {
+            for (Map.Entry<String, TypePage.DeclarationData> entry : declarations.entrySet()) {
                 if (entry.getKey().startsWith(prefix)) {
                     return entry.getValue().typeName;
                 }
@@ -696,7 +795,7 @@ public class JavaFilePage extends TypePage {
             return reference;
         }
 
-        // --- Add strings --- //
+        // --- Add strings ---
         public void enterLiteral(JavaParser.LiteralContext ctx) {
             TerminalNode stringLiteral = ctx.StringLiteral();
 

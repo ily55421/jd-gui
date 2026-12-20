@@ -26,13 +26,15 @@ public class DynamicPage
         extends JPanel
         implements ContentCopyable, ContentSavable, ContentSearchable, ContentSelectable, FocusedTypeGettable,
                    IndexesChangeListener, LineNumberNavigable, PreferencesChangeListener, UriGettable, UriOpenable,
-                   API.LoadSourceListener
+                   API.LoadSourceListener, Disposable
 {
     protected API api;
     protected Container.Entry entry;
-    protected TypePage page;
+    protected volatile TypePage page;
     protected URI lastOpenedUri;
     protected Collection<Future<Indexes>> lastCollectionOfFutureIndexes;
+    protected volatile boolean disposed = false;
+    protected volatile boolean sourceApplied = false;
 
     public DynamicPage(API api, Container.Entry entry) {
         super(new BorderLayout());
@@ -57,7 +59,12 @@ public class DynamicPage
 
     // --- ContentSavable --- //
     @Override public String getFileName() { return page.getFileName(); }
-    @Override public void save(API api, OutputStream outputStream) { page.save(api, outputStream); }
+    @Override public void save(API api, OutputStream outputStream) {
+        TypePage current = page;
+        if (current != null) {
+            current.save(api, outputStream);
+        }
+    }
 
     // --- ContentSearchable --- //
     @Override public boolean highlightText(String text, boolean caseSensitive) { return page.highlightText(text, caseSensitive); }
@@ -92,15 +99,33 @@ public class DynamicPage
     // --- UriOpenable --- //
     @Override public boolean openUri(URI uri) { return page.openUri(lastOpenedUri = uri); }
 
+    // --- Disposable --- //
+    @Override
+    public void dispose() {
+        disposed = true;
+        TypePage current = page;
+        if (current != null) {
+            current.dispose();
+        }
+    }
+
     // --- LoadSourceListener --- //
     @Override public void sourceLoaded(String source) {
         SwingUtilities.invokeLater(() -> {
+            if (disposed || sourceApplied || (source == null) || (page == null)) {
+                return;
+            }
+            sourceApplied = true;
             // Replace the decompiled source code by the original
             Point viewPosition = page.getScrollPane().getViewport().getViewPosition();
+            int caretPosition = page.textArea.getCaretPosition();
 
             removeAll();
             add(page = new JavaFilePage(api, new DelegatedEntry(entry, source)));
             page.getScrollPane().getViewport().setViewPosition(viewPosition);
+            page.textArea.setCaretPosition(Math.min(caretPosition, page.textArea.getDocument().getLength()));
+            revalidate();
+            repaint();
 
             if (lastOpenedUri != null) {
                 page.openUri(lastOpenedUri);

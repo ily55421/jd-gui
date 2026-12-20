@@ -18,7 +18,13 @@ public class ZipFileIndexerProvider extends AbstractIndexerProvider {
 
     @Override
     public void index(API api, Container.Entry entry, Indexes indexes) {
+        if (Thread.currentThread().isInterrupted()) {
+            return;
+        }
         for (Container.Entry e : entry.getChildren()) {
+            if (Thread.currentThread().isInterrupted()) {
+                return;
+            }
             if (e.isDirectory()) {
                 index(api, e, indexes);
             } else {

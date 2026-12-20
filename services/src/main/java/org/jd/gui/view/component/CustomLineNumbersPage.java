@@ -44,6 +44,13 @@ public abstract class CustomLineNumbersPage extends HyperlinkPage {
      */
     protected int[] lineNumberMap = null;
     protected int maxLineNumber = 0;
+    /**
+     * 非零行号映射的有序索引，用于二分定位（原实现每次从后向前线性扫描）。
+     */
+    protected int[] mappedTextAreaLines = new int[16];
+    protected int[] mappedSourceLines = new int[16];
+    protected int mappedCount = 0;
+    protected boolean mappingMonotonic = true;
 
     protected void setMaxLineNumber(int maxLineNumber) {
         if (maxLineNumber > 0) {
@@ -64,7 +71,10 @@ public abstract class CustomLineNumbersPage extends HyperlinkPage {
         int len = text.length();
 
         if (len == 0) {
-            setMaxLineNumber(0);
+            this.maxLineNumber = 0;
+            this.lineNumberMap = null;
+            mappedCount = 0;
+            mappingMonotonic = true;
         } else {
             int mln = len - text.replace("\n", "").length();
 
@@ -72,11 +82,13 @@ public abstract class CustomLineNumbersPage extends HyperlinkPage {
                 mln++;
             }
 
-            setMaxLineNumber(mln);
+            this.lineNumberMap = new int[mln + 1];
+            this.maxLineNumber = mln;
 
             for (int i=1; i<=maxLineNumber; i++) {
                 lineNumberMap[i] = i;
             }
+            rebuildLineNumberIndex();
         }
     }
 
@@ -84,18 +96,98 @@ public abstract class CustomLineNumbersPage extends HyperlinkPage {
         if (originalLineNumber > 0) {
             setMaxLineNumber(textAreaLineNumber);
             lineNumberMap[textAreaLineNumber] = originalLineNumber;
+            appendMappedLine(textAreaLineNumber, originalLineNumber);
         }
+    }
+
+    protected void appendMappedLine(int textAreaLineNumber, int originalLineNumber) {
+        if (mappedCount == mappedTextAreaLines.length) {
+            int newSize = Math.max(16, mappedTextAreaLines.length * 2);
+            int[] tmpLines = new int[newSize];
+            int[] tmpSources = new int[newSize];
+            System.arraycopy(mappedTextAreaLines, 0, tmpLines, 0, mappedCount);
+            System.arraycopy(mappedSourceLines, 0, tmpSources, 0, mappedCount);
+            mappedTextAreaLines = tmpLines;
+            mappedSourceLines = tmpSources;
+        }
+        if ((mappedCount > 0) && (originalLineNumber < mappedSourceLines[mappedCount - 1])) {
+            mappingMonotonic = false;
+        }
+        mappedTextAreaLines[mappedCount] = textAreaLineNumber;
+        mappedSourceLines[mappedCount] = originalLineNumber;
+        mappedCount++;
+    }
+
+    protected void rebuildLineNumberIndex() {
+        mappedCount = 0;
+        mappingMonotonic = true;
+
+        if (lineNumberMap == null) {
+            return;
+        }
+
+        int length = lineNumberMap.length;
+        if (mappedTextAreaLines.length < length) {
+            int newSize = Math.max(16, length);
+            mappedTextAreaLines = new int[newSize];
+            mappedSourceLines = new int[newSize];
+        }
+
+        int lastSourceLine = Integer.MIN_VALUE;
+        for (int i = 1; i < length; i++) {
+            int sln = lineNumberMap[i];
+            if (sln > 0) {
+                if ((mappedCount > 0) && (sln < lastSourceLine)) {
+                    mappingMonotonic = false;
+                }
+                lastSourceLine = sln;
+                mappedTextAreaLines[mappedCount] = i;
+                mappedSourceLines[mappedCount] = sln;
+                mappedCount++;
+            }
+        }
+    }
+
+    protected void setLineNumberMap(int[] lineNumberMap, int maxLineNumber) {
+        this.lineNumberMap = lineNumberMap;
+        this.maxLineNumber = maxLineNumber;
+        rebuildLineNumberIndex();
     }
 
     protected void clearLineNumbers() {
         if (lineNumberMap != null) {
             Arrays.fill(lineNumberMap, 0);
         }
+        mappedCount = 0;
+        mappingMonotonic = true;
     }
 
     protected int getMaximumSourceLineNumber() { return maxLineNumber; }
 
     protected int getTextAreaLineNumber(int originalLineNumber) {
+        if ((lineNumberMap == null) || (lineNumberMap.length == 0)) {
+            return 1;
+        }
+
+        if (mappingMonotonic) {
+            int low = 0;
+            int high = mappedCount - 1;
+            int best = -1;
+
+            while (low <= high) {
+                int mid = (low + high) >>> 1;
+                if (mappedSourceLines[mid] <= originalLineNumber) {
+                    best = mid;
+                    low = mid + 1;
+                } else {
+                    high = mid - 1;
+                }
+            }
+
+            return (best >= 0) ? mappedTextAreaLines[best] : 1;
+        }
+
+        // 非单调映射回退到线性扫描，保证与旧实现语义一致
         int textAreaLineNumber = 1;
         int greatestLowerSourceLineNumber = 0;
         int i = lineNumberMap.length;
@@ -292,24 +384,32 @@ public abstract class CustomLineNumbersPage extends HyperlinkPage {
             }
         }
 
+        protected Font cachedPreferredFont;
+        protected int cachedPreferredLineCount = -1;
+
         public int getRhsBorderWidth() { return ((RSyntaxTextArea)rTextArea).isCodeFoldingEnabled() ? 0 : 4; }
 
         @Override
         public Dimension getPreferredSize() {
-            if (preferredSize == null) {
-                int lineCount = getMaximumSourceLineNumber();
+            int lineCount = getMaximumSourceLineNumber();
+            Font font = getFont();
+            boolean fontChanged = (cachedPreferredFont == null) ? (font != null) : !cachedPreferredFont.equals(font);
+
+            if ((preferredSize == null) || (lineCount != cachedPreferredLineCount) || fontChanged) {
+                cachedPreferredLineCount = lineCount;
+                cachedPreferredFont = font;
 
                 if (lineCount > 0) {
-                    Font font = getFont();
-                    FontMetrics fontMetrics = getFontMetrics(font);
-                    int count = 1;
+                    int digits = 1;
+                    int value = lineCount;
 
-                    while (lineCount >= 10) {
-                        lineCount = lineCount / 10;
-                        count++;
+                    while (value >= 10) {
+                        value = value / 10;
+                        digits++;
                     }
 
-                    int preferredWidth = fontMetrics.charWidth('9') * count + 10;
+                    FontMetrics fontMetrics = getFontMetrics(font);
+                    int preferredWidth = fontMetrics.charWidth('9') * digits + 10;
                     preferredSize = new Dimension(preferredWidth, 0);
                 } else {
                     preferredSize = new Dimension(0, 0);

@@ -7,22 +7,27 @@
 
 package org.jd.gui.view.component;
 
-import org.fife.ui.rsyntaxtextarea.DocumentRange;
-import org.fife.ui.rsyntaxtextarea.SyntaxConstants;
 import org.jd.core.v1.ClassFileToJavaSourceDecompiler;
 import org.jd.gui.api.API;
 import org.jd.gui.api.model.Container;
-import org.jd.gui.util.decompiler.*;
+import org.jd.gui.util.concurrent.TaskManager;
+import org.jd.gui.util.decompiler.ContainerLoader;
+import org.jd.gui.util.decompiler.LineNumberStringBuilderPrinter;
+import org.jd.gui.util.decompiler.NopPrinter;
+import org.jd.gui.util.decompiler.StringBuilderPrinter;
 import org.jd.gui.util.exception.ExceptionUtil;
 import org.jd.gui.util.io.NewlineOutputStream;
 
+import javax.swing.SwingUtilities;
 import javax.swing.text.BadLocationException;
 import javax.swing.text.DefaultCaret;
 import java.awt.*;
 import java.io.*;
 import java.nio.charset.Charset;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.Future;
 
 public class ClassFilePage extends TypePage {
     protected static final String ESCAPE_UNICODE_CHARACTERS   = "ClassFileDecompilerPreferences.escapeUnicodeCharacters";
@@ -34,12 +39,14 @@ public class ClassFilePage extends TypePage {
     protected static final ClassFileToJavaSourceDecompiler DECOMPILER = new ClassFileToJavaSourceDecompiler();
 
     protected int maximumLineNumber = -1;
+    protected volatile long decompileVersion = 0L;
+    protected volatile Future<?> decompileFuture;
 
     static {
         // Early class loading
         try {
             String internalTypeName = ClassFilePage.class.getName().replace('.', '/');
-            DECOMPILER.decompile(new ClassPathLoader(), new NopPrinter(), internalTypeName);
+            DECOMPILER.decompile(new org.jd.gui.util.decompiler.ClassPathLoader(), new NopPrinter(), internalTypeName);
         } catch (Throwable t) {
             assert ExceptionUtil.printStackTrace(t);
         }
@@ -49,59 +56,130 @@ public class ClassFilePage extends TypePage {
         super(api, entry);
         Map<String, String> preferences = api.getPreferences();
         // Init view
-        setErrorForeground(Color.decode(preferences.get("JdGuiPreferences.errorBackgroundColor")));
-        // Display source
+        String errorColor = (preferences == null) ? null : preferences.get("JdGuiPreferences.errorBackgroundColor");
+        if (errorColor != null) {
+            try {
+                setErrorForeground(Color.decode(errorColor));
+            } catch (NumberFormatException e) {
+                assert ExceptionUtil.printStackTrace(e);
+            }
+        }
+        // 先显示轻量加载状态，反编译在后台完成
+        setText("// Decompiling...");
         decompile(preferences);
     }
 
     public void decompile(Map<String, String> preferences) {
-        try {
-            // Clear ...
-            clearHyperlinks();
-            clearLineNumbers();
-            declarations.clear();
-            typeDeclarations.clear();
-            strings.clear();
+        final long version = ++decompileVersion;
+        Future<?> previous = decompileFuture;
+        decompileFuture = null;
+        if (previous != null) {
+            previous.cancel(true);
+        }
+        final Map<String, String> prefs = (preferences == null)
+                ? Collections.<String, String>emptyMap()
+                : new HashMap<>(preferences);
+        final Container.Entry targetEntry = entry;
 
+        if (disposed) {
+            return;
+        }
+
+        decompileFuture = TaskManager.getInstance().cpuExecutor().submit(() -> {
+            TypePageData data = computeDecompilation(targetEntry, prefs);
+
+            if (Thread.currentThread().isInterrupted() || disposed || version != decompileVersion) {
+                return;
+            }
+
+            SwingUtilities.invokeLater(() -> applyDecompilation(version, data));
+        });
+    }
+
+    /**
+     * 纯计算阶段：不访问任何 Swing 组件，可在后台线程安全执行。
+     */
+    protected TypePageData computeDecompilation(Container.Entry targetEntry, Map<String, String> preferences) {
+        return decompileToData(targetEntry, preferences);
+    }
+
+    public static TypePageData decompileToData(Container.Entry targetEntry, Map<String, String> preferences) {
+        TypePageData data = new TypePageData();
+
+        try {
             // Init preferences
             boolean realignmentLineNumbers = getPreferenceValue(preferences, REALIGN_LINE_NUMBERS, false);
             boolean unicodeEscape = getPreferenceValue(preferences, ESCAPE_UNICODE_CHARACTERS, false);
+            data.lineNumbersEnabled = true;
+            data.showMisalignment = realignmentLineNumbers;
 
             Map<String, Object> configuration = new HashMap<>();
             configuration.put("realignLineNumbers", realignmentLineNumbers);
 
-            setShowMisalignment(realignmentLineNumbers);
-
             // Init loader
-            ContainerLoader loader = new ContainerLoader(entry);
+            ContainerLoader loader = new ContainerLoader(targetEntry);
 
-            // Init printer
-            ClassFilePrinter printer = new ClassFilePrinter();
+            // Init data printer
+            DataPrinter printer = new DataPrinter(data);
             printer.setRealignmentLineNumber(realignmentLineNumbers);
             printer.setUnicodeEscape(unicodeEscape);
 
             // Format internal name
-            String entryPath = entry.getPath();
+            String entryPath = targetEntry.getPath();
             assert entryPath.endsWith(".class");
             String entryInternalName = entryPath.substring(0, entryPath.length() - 6); // 6 = ".class".length()
 
-            // Decompile class file
-            DECOMPILER.decompile(loader, printer, entryInternalName, configuration);
+            // 每个任务使用独立反编译器实例，避免共享状态
+            new ClassFileToJavaSourceDecompiler().decompile(loader, printer, entryInternalName, configuration);
         } catch (Throwable t) {
             assert ExceptionUtil.printStackTrace(t);
-            setText("// INTERNAL ERROR //");
+            data = new TypePageData();
+            data.text = "// INTERNAL ERROR //";
+            data.lineNumbersEnabled = true;
         }
 
-        maximumLineNumber = getMaximumSourceLineNumber();
+        return data;
+    }
+
+    /**
+     * EDT 应用阶段：一次性替换文档、声明、链接与行号映射。
+     */
+    protected void applyDecompilation(long version, TypePageData data) {
+        if (disposed || version != decompileVersion || data == null) {
+            return;
+        }
+
+        DefaultCaret caret = (DefaultCaret)textArea.getCaret();
+        int updatePolicy = caret.getUpdatePolicy();
+
+        try {
+            caret.setUpdatePolicy(DefaultCaret.NEVER_UPDATE);
+            clearHyperlinks();
+            applyTypePageData(data);
+            setShowMisalignment(data.showMisalignment);
+            scrollPane.setLineNumbersEnabled(data.lineNumbersEnabled);
+            maximumLineNumber = data.maxLineNumber;
+            textArea.setText(data.text);
+            textArea.setCaretPosition(0);
+        } finally {
+            caret.setUpdatePolicy(updatePolicy);
+        }
+
+        revalidate();
+        repaint();
+
+        if ((collectionOfFutureIndexes != null) && !collectionOfFutureIndexes.isEmpty()) {
+            indexesChanged(collectionOfFutureIndexes);
+        }
     }
 
     protected static boolean getPreferenceValue(Map<String, String> preferences, String key, boolean defaultValue) {
-        String v = preferences.get(key);
+        String v = (preferences == null) ? null : preferences.get(key);
         return (v == null) ? defaultValue : Boolean.valueOf(v);
     }
 
     @Override
-    public String getSyntaxStyle() { return SyntaxConstants.SYNTAX_STYLE_JAVA; }
+    public String getSyntaxStyle() { return org.fife.ui.rsyntaxtextarea.SyntaxConstants.SYNTAX_STYLE_JAVA; }
 
     // --- ContentSavable --- //
     @Override
@@ -138,7 +216,7 @@ public class ClassFilePage extends TypePage {
             String entryInternalName = entryPath.substring(0, entryPath.length() - 6); // 6 = ".class".length()
 
             // Decompile class file
-            DECOMPILER.decompile(loader, printer, entryInternalName, configuration);
+            new ClassFileToJavaSourceDecompiler().decompile(loader, printer, entryInternalName, configuration);
 
             StringBuilder stringBuffer = printer.getStringBuffer();
 
@@ -171,7 +249,7 @@ public class ClassFilePage extends TypePage {
                 }
                 // Add JD-Core version
                 stringBuffer.append("\n * JD-Core Version:       ");
-                stringBuffer.append(preferences.get(JD_CORE_VERSION));
+                stringBuffer.append((preferences == null) ? null : preferences.get(JD_CORE_VERSION));
                 stringBuffer.append("\n */");
             }
 
@@ -200,9 +278,12 @@ public class ClassFilePage extends TypePage {
         int textAreaLineNumber = getTextAreaLineNumber(lineNumber);
         if (textAreaLineNumber > 0) {
             try {
+                if (textAreaLineNumber > textArea.getLineCount()) {
+                    return;
+                }
                 int start = textArea.getLineStartOffset(textAreaLineNumber - 1);
                 int end = textArea.getLineEndOffset(textAreaLineNumber - 1);
-                setCaretPositionAndCenter(new DocumentRange(start, end));
+                setCaretPositionAndCenter(new org.fife.ui.rsyntaxtextarea.DocumentRange(start, end));
             } catch (BadLocationException e) {
                 assert ExceptionUtil.printStackTrace(e);
             }
@@ -215,45 +296,60 @@ public class ClassFilePage extends TypePage {
     // --- PreferencesChangeListener --- //
     @Override
     public void preferencesChanged(Map<String, String> preferences) {
-        DefaultCaret caret = (DefaultCaret)textArea.getCaret();
-        int updatePolicy = caret.getUpdatePolicy();
-
-        caret.setUpdatePolicy(DefaultCaret.NEVER_UPDATE);
+        // 复用同一异步管线；旧任务取消或按版本丢弃
         decompile(preferences);
-        caret.setUpdatePolicy(updatePolicy);
-
         super.preferencesChanged(preferences);
     }
 
-    public class ClassFilePrinter extends StringBuilderPrinter {
+    @Override
+    public void dispose() {
+        decompileVersion++;
+        Future<?> future = decompileFuture;
+        decompileFuture = null;
+        if (future != null) {
+            future.cancel(true);
+        }
+        super.dispose();
+    }
+
+    /**
+     * 纯数据收集器：不触碰 Swing 组件，可在后台线程安全运行。
+     */
+    protected static class DataPrinter extends StringBuilderPrinter {
+        protected final TypePageData data;
         protected HashMap<String, ReferenceData> referencesCache = new HashMap<>();
 
         // Manage line number and misalignment
         int textAreaLineNumber = 1;
+
+        public DataPrinter(TypePageData data) {
+            this.data = data;
+        }
 
         @Override
         public void start(int maxLineNumber, int majorVersion, int minorVersion) {
             super.start(maxLineNumber, majorVersion, minorVersion);
 
             if (maxLineNumber == 0) {
-                scrollPane.setLineNumbersEnabled(false);
+                data.lineNumbersEnabled = false;
             } else {
-                setMaxLineNumber(maxLineNumber);
+                data.lineNumbersEnabled = true;
+                data.setMaxLineNumber(maxLineNumber);
             }
         }
 
         @Override
         public void end() {
-            setText(stringBuffer.toString());
+            data.text = stringBuffer.toString();
         }
 
-        // --- Add strings --- //
+        // --- Add strings ---
         @Override
         public void printStringConstant(String constant, String ownerInternalName) {
             if (constant == null) constant = "null";
             if (ownerInternalName == null) ownerInternalName = "null";
 
-            strings.add(new TypePage.StringData(stringBuffer.length(), constant.length(), constant, ownerInternalName));
+            data.strings.add(new TypePage.StringData(stringBuffer.length(), constant.length(), constant, ownerInternalName));
             super.printStringConstant(constant, ownerInternalName);
         }
 
@@ -265,15 +361,15 @@ public class ClassFilePage extends TypePage {
 
             switch (type) {
                 case TYPE:
-                    TypePage.DeclarationData data = new TypePage.DeclarationData(stringBuffer.length(), name.length(), internalTypeName, null, null);
-                    declarations.put(internalTypeName, data);
-                    typeDeclarations.put(stringBuffer.length(), data);
+                    TypePage.DeclarationData declarationData = new TypePage.DeclarationData(stringBuffer.length(), name.length(), internalTypeName, null, null);
+                    data.declarations.put(internalTypeName, declarationData);
+                    data.typeDeclarations.put(stringBuffer.length(), declarationData);
                     break;
                 case CONSTRUCTOR:
-                    declarations.put(internalTypeName + "-<init>-" + descriptor, new TypePage.DeclarationData(stringBuffer.length(), name.length(), internalTypeName, "<init>", descriptor));
+                    data.declarations.put(internalTypeName + "-<init>-" + descriptor, new TypePage.DeclarationData(stringBuffer.length(), name.length(), internalTypeName, "<init>", descriptor));
                     break;
                 default:
-                    declarations.put(internalTypeName + '-' + name + '-' + descriptor, new TypePage.DeclarationData(stringBuffer.length(), name.length(), internalTypeName, name, descriptor));
+                    data.declarations.put(internalTypeName + '-' + name + '-' + descriptor, new TypePage.DeclarationData(stringBuffer.length(), name.length(), internalTypeName, name, descriptor));
                     break;
             }
             super.printDeclaration(type, internalTypeName, name, descriptor);
@@ -285,24 +381,29 @@ public class ClassFilePage extends TypePage {
             if (name == null) name = "null";
             if (descriptor == null) descriptor = "null";
 
+            int position = stringBuffer.length();
+            TypePage.HyperlinkReferenceData hyperlink;
+
             switch (type) {
                 case TYPE:
-                    addHyperlink(new TypePage.HyperlinkReferenceData(stringBuffer.length(), name.length(), newReferenceData(internalTypeName, null, null, ownerInternalName)));
+                    hyperlink = new TypePage.HyperlinkReferenceData(position, name.length(), newReferenceData(internalTypeName, null, null, ownerInternalName));
                     break;
                 case CONSTRUCTOR:
-                    addHyperlink(new TypePage.HyperlinkReferenceData(stringBuffer.length(), name.length(), newReferenceData(internalTypeName, "<init>", descriptor, ownerInternalName)));
+                    hyperlink = new TypePage.HyperlinkReferenceData(position, name.length(), newReferenceData(internalTypeName, "<init>", descriptor, ownerInternalName));
                     break;
                 default:
-                    addHyperlink(new TypePage.HyperlinkReferenceData(stringBuffer.length(), name.length(), newReferenceData(internalTypeName, name, descriptor, ownerInternalName)));
+                    hyperlink = new TypePage.HyperlinkReferenceData(position, name.length(), newReferenceData(internalTypeName, name, descriptor, ownerInternalName));
                     break;
             }
+
+            data.hyperlinks.put(hyperlink.startPosition, hyperlink);
             super.printReference(type, internalTypeName, name, descriptor, ownerInternalName);
         }
 
         @Override
         public void startLine(int lineNumber) {
             super.startLine(lineNumber);
-            setLineNumber(textAreaLineNumber, lineNumber);
+            data.setLineNumber(textAreaLineNumber, lineNumber);
         }
         @Override
         public void endLine() {
@@ -317,15 +418,15 @@ public class ClassFilePage extends TypePage {
             }
         }
 
-        // --- Add references --- //
+        // --- Add references ---
         public TypePage.ReferenceData newReferenceData(String internalName, String name, String descriptor, String scopeInternalName) {
             String key = internalName + '-' + name + '-'+ descriptor + '-' + scopeInternalName;
-            ReferenceData reference = referencesCache.get(key);
+            TypePage.ReferenceData reference = referencesCache.get(key);
 
             if (reference == null) {
                 reference = new TypePage.ReferenceData(internalName, name, descriptor, scopeInternalName);
                 referencesCache.put(key, reference);
-                references.add(reference);
+                data.references.add(reference);
             }
 
             return reference;

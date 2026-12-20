@@ -17,6 +17,12 @@ public interface Container {
     Entry getRoot();
 
     /**
+     * 释放容器持有的文件系统、临时文件等资源。
+     */
+    default void dispose() {
+    }
+
+    /**
      * File or directory
      */
     interface Entry {

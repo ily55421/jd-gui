@@ -17,12 +17,14 @@ import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class SaveAllSourcesController implements SourcesSavable.Controller, SourcesSavable.Listener {
     protected API api;
     protected SaveAllSourcesView saveAllSourcesView;
-    protected boolean cancel;
+    protected final AtomicBoolean cancel = new AtomicBoolean(false);
+    protected volatile boolean active = false;
     protected int counter;
     protected int mask;
 
@@ -32,7 +34,9 @@ public class SaveAllSourcesController implements SourcesSavable.Controller, Sour
         this.saveAllSourcesView = new SaveAllSourcesView(mainFrame, this::onCanceled);
     }
 
-    public void show(ScheduledExecutorService executor, SourcesSavable savable, File file) {
+    public void show(Executor executor, SourcesSavable savable, File file) {
+        cancel.set(false);
+        active = true;
         // Show
         this.saveAllSourcesView.show(file);
         // Execute background task
@@ -42,15 +46,12 @@ public class SaveAllSourcesController implements SourcesSavable.Controller, Sour
             saveAllSourcesView.updateProgressBar(0);
             saveAllSourcesView.setMaxValue(fileCount);
 
-            cancel = false;
             counter = 0;
             mask = 2;
-
             while (fileCount > 64) {
                 fileCount >>= 1;
                 mask <<= 1;
             }
-
             mask--;
 
             try {
@@ -62,26 +63,27 @@ public class SaveAllSourcesController implements SourcesSavable.Controller, Sour
                 } catch (Exception e) {
                     assert ExceptionUtil.printStackTrace(e);
                     saveAllSourcesView.showActionFailedDialog();
-                    cancel = true;
+                    cancel.set(true);
                 }
 
-                if (cancel) {
+                if (cancel.get()) {
                     Files.deleteIfExists(path);
                 }
             } catch (Throwable t) {
                 assert ExceptionUtil.printStackTrace(t);
+            } finally {
+                active = false;
+                saveAllSourcesView.hide();
             }
-
-            saveAllSourcesView.hide();
         });
     }
 
-    public boolean isActivated() { return saveAllSourcesView.isVisible(); }
+    public boolean isActivated() { return active || saveAllSourcesView.isVisible(); }
 
-    protected void onCanceled() { cancel = true; }
+    protected void onCanceled() { cancel.set(true); }
 
     // --- SourcesSavable.Controller --- //
-    @Override public boolean isCancelled() { return cancel; }
+    @Override public boolean isCancelled() { return cancel.get(); }
 
     // --- SourcesSavable.Listener --- //
     @Override

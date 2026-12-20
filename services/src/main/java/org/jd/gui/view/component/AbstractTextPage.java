@@ -30,8 +30,9 @@ import java.net.URLDecoder;
 import java.util.HashMap;
 import java.util.Map;
 
-public class AbstractTextPage extends JPanel implements LineNumberNavigable, ContentSearchable, UriOpenable, PreferencesChangeListener {
+public class AbstractTextPage extends JPanel implements LineNumberNavigable, ContentSearchable, UriOpenable, PreferencesChangeListener, org.jd.gui.api.feature.Disposable {
     protected static final String FONT_SIZE_KEY = "ViewerPreferences.fontSize";
+    protected static final int LARGE_TEXT_THRESHOLD = 1_000_000;
 
     protected static final ImageIcon COLLAPSED_ICON = new ImageIcon(AbstractTextPage.class.getClassLoader().getResource("org/jd/gui/images/plus.png"));
     protected static final ImageIcon EXPANDED_ICON = new ImageIcon(AbstractTextPage.class.getClassLoader().getResource("org/jd/gui/images/minus.png"));
@@ -46,7 +47,9 @@ public class AbstractTextPage extends JPanel implements LineNumberNavigable, Con
     protected RSyntaxTextArea textArea;
     protected RTextScrollPane scrollPane;
 
+    protected volatile String cachedText;
     protected Map<String, String> preferences;
+    protected volatile boolean textPageDisposed = false;
 
     public AbstractTextPage() {
         super(new BorderLayout());
@@ -141,14 +144,17 @@ public class AbstractTextPage extends JPanel implements LineNumberNavigable, Con
 
     protected RSyntaxTextArea newSyntaxTextArea() { return new RSyntaxTextArea(); }
 
-    public String getText() { return textArea.getText(); }
+    public String getText() { return (cachedText != null) ? cachedText : textArea.getText(); }
 
     public JScrollPane getScrollPane() {
         return scrollPane;
     }
 
     public void setText(String text) {
-        textArea.setText(text);
+        this.cachedText = (text == null) ? "" : text;
+        // 超大文本默认关闭代码折叠，降低高亮/解析开销
+        textArea.setCodeFoldingEnabled(this.cachedText.length() <= LARGE_TEXT_THRESHOLD);
+        textArea.setText(this.cachedText);
         textArea.setCaretPosition(0);
     }
 
@@ -260,6 +266,10 @@ public class AbstractTextPage extends JPanel implements LineNumberNavigable, Con
             textArea.setCaretPosition(textArea.getSelectionStart());
 
             SearchContext context = newSearchContext(text, caseSensitive, false, true, false);
+            if (getText().length() > LARGE_TEXT_THRESHOLD) {
+                // 超大文本实时输入时只高亮当前匹配，避免全量 markAll 卡顿
+                context.setMarkAll(false);
+            }
             SearchResult result = SearchEngine.find(textArea, context);
 
             if (!result.wasFound()) {
@@ -426,5 +436,10 @@ public class AbstractTextPage extends JPanel implements LineNumberNavigable, Con
         }
 
         this.preferences = preferences;
+    }
+
+    @Override
+    public void dispose() {
+        textPageDisposed = true;
     }
 }

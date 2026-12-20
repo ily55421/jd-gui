@@ -15,11 +15,13 @@ import org.jd.gui.api.model.Type;
 import org.jd.gui.model.container.DelegatingFilterContainer;
 import org.jd.gui.service.type.TypeFactoryService;
 import org.jd.gui.spi.TypeFactory;
+import org.jd.gui.util.concurrent.BoundedCache;
 import org.jd.gui.util.exception.ExceptionUtil;
 import org.jd.gui.util.function.TriConsumer;
 import org.jd.gui.view.SearchInConstantPoolsView;
 
-import javax.swing.*;
+import javax.swing.JFrame;
+import javax.swing.SwingUtilities;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.*;
@@ -27,22 +29,30 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 public class SearchInConstantPoolsController implements IndexesChangeListener {
     protected static final int CACHE_MAX_ENTRIES = 5*20*9;
+    protected static final long CACHE_MAX_WEIGHT = 200_000L;
+    protected static final int SEARCH_DEBOUNCE_MS = 250;
 
     protected API api;
     protected ScheduledExecutorService executor;
 
     protected JFrame mainFrame;
     protected SearchInConstantPoolsView searchInConstantPoolsView;
-    protected Map<String, Map<String, Collection>> cache;
-    protected Set<DelegatingFilterContainer> delegatingFilterContainers = new HashSet<>();
-    protected Collection<Future<Indexes>> collectionOfFutureIndexes;
-    protected Consumer<URI> openCallback;
-    protected long indexesHashCode = 0L;
+    protected final BoundedCache<String, Map<String, Collection>> cache;
+    protected volatile List<DelegatingFilterContainer> delegatingFilterContainers = Collections.emptyList();
+    protected volatile Collection<Future<Indexes>> collectionOfFutureIndexes = Collections.emptyList();
+    protected volatile Consumer<URI> openCallback;
+    protected long indexesVersion = 0L;
+
+    protected final javax.swing.Timer debounceTimer;
+    protected Future<?> currentFuture;
+    protected volatile long requestId = 0L;
+    protected volatile boolean disposed = false;
 
     @SuppressWarnings("unchecked")
     public SearchInConstantPoolsController(API api, ScheduledExecutorService executor, JFrame mainFrame) {
@@ -53,93 +63,212 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
         this.searchInConstantPoolsView = new SearchInConstantPoolsView(
             api, mainFrame,
             new BiConsumer<String, Integer>() {
-                @Override public void accept(String pattern, Integer flags) { updateTree(pattern, flags); }
+                @Override public void accept(String pattern, Integer flags) { onCriteriaChanged(pattern, flags); }
             },
             new TriConsumer<URI, String, Integer>() {
                 @Override public void accept(URI uri, String pattern, Integer flags) { onTypeSelected(uri, pattern, flags); }
             }
         );
-        // Create result cache
-        this.cache = new LinkedHashMap<String, Map<String, Collection>>(CACHE_MAX_ENTRIES*3/2, 0.7f, true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<String, Map<String, Collection>> eldest) {
-                return size() > CACHE_MAX_ENTRIES;
-            }
-        };
+        this.searchInConstantPoolsView.setHiddenCallback(this::cancelSearch);
+        // Create result cache (线程安全、按条目数与估算权重双上限)
+        this.cache = new BoundedCache<>(CACHE_MAX_ENTRIES, CACHE_MAX_WEIGHT, SearchInConstantPoolsController::estimateWeight);
+        this.debounceTimer = new javax.swing.Timer(SEARCH_DEBOUNCE_MS, e -> {
+            ((javax.swing.Timer)e.getSource()).stop();
+            updateTree(searchInConstantPoolsView.getPattern(), searchInConstantPoolsView.getFlags());
+        });
+        this.debounceTimer.setRepeats(false);
     }
 
     public void show(Collection<Future<Indexes>> collectionOfFutureIndexes, Consumer<URI> openCallback) {
         // Init attributes
-        this.collectionOfFutureIndexes = collectionOfFutureIndexes;
+        this.collectionOfFutureIndexes = snapshot(collectionOfFutureIndexes);
         this.openCallback = openCallback;
         // Refresh view
-        long hashCode = collectionOfFutureIndexes.hashCode();
-        if (hashCode != indexesHashCode) {
-            // List of indexes has changed
-            updateTree(searchInConstantPoolsView.getPattern(), searchInConstantPoolsView.getFlags());
-            indexesHashCode = hashCode;
+        long version = Indexes.collectionVersion(this.collectionOfFutureIndexes);
+        if (version != indexesVersion) {
+            cache.clear();
+            indexesVersion = version;
         }
+        updateTree(searchInConstantPoolsView.getPattern(), searchInConstantPoolsView.getFlags());
         // Show
         searchInConstantPoolsView.show();
     }
 
+    protected static Collection<Future<Indexes>> snapshot(Collection<Future<Indexes>> collection) {
+        return (collection == null) ? Collections.emptyList() : new ArrayList<>(collection);
+    }
+
+    /**
+     * 搜索条件变化（EDT）：250ms 防抖，避免每次按键都提交后台任务。
+     */
+    protected void onCriteriaChanged(String pattern, Integer flags) {
+        if (disposed) {
+            return;
+        }
+        if (debounceTimer.isRunning()) {
+            debounceTimer.stop();
+        }
+        if ((pattern == null) || pattern.isEmpty()) {
+            cancelSearch();
+            delegatingFilterContainers = Collections.emptyList();
+            searchInConstantPoolsView.updateTree(Collections.emptyList(), 0);
+            return;
+        }
+        debounceTimer.restart();
+    }
+
+    protected void cancelSearch() {
+        requestId++;
+        if (debounceTimer.isRunning()) {
+            debounceTimer.stop();
+        }
+        Future<?> future = currentFuture;
+        currentFuture = null;
+        if (future != null) {
+            future.cancel(true);
+        }
+        if (!disposed) {
+            searchInConstantPoolsView.hideWaitCursor();
+        }
+    }
+
+    public void dispose() {
+        disposed = true;
+        cancelSearch();
+        cache.clear();
+        delegatingFilterContainers = Collections.emptyList();
+    }
+
+    protected boolean isStale(long request) {
+        return disposed || (request != requestId) || Thread.currentThread().isInterrupted();
+    }
+
+    public static String buildCacheKey(long indexVersion, String indexName, String pattern) {
+        return indexVersion + "***" + indexName + "***" + pattern;
+    }
+
+    public static String getPrefixCacheKey(String key) {
+        return key.substring(0, key.length() - 1);
+    }
+
+    protected static long estimateWeight(Map<String, Collection> map) {
+        long weight = 1L;
+        if (map != null) {
+            for (Map.Entry<String, Collection> entry : map.entrySet()) {
+                weight += 1L;
+                Collection collection = entry.getValue();
+                if (collection != null) {
+                    weight += collection.size();
+                }
+            }
+        }
+        return weight;
+    }
+
     @SuppressWarnings("unchecked")
     protected void updateTree(String pattern, int flags) {
-        delegatingFilterContainers.clear();
+        final long req = ++requestId;
+        if (debounceTimer.isRunning()) {
+            debounceTimer.stop();
+        }
+        Future<?> previous = currentFuture;
+        currentFuture = null;
+        if (previous != null) {
+            previous.cancel(true);
+        }
+        if (disposed) {
+            return;
+        }
 
-        executor.execute(() -> {
-            // Waiting the end of indexation...
-            searchInConstantPoolsView.showWaitCursor();
+        if ((pattern == null) || pattern.isEmpty()) {
+            delegatingFilterContainers = Collections.emptyList();
+            searchInConstantPoolsView.hideWaitCursor();
+            searchInConstantPoolsView.updateTree(Collections.emptyList(), 0);
+            return;
+        }
 
+        final String query = pattern;
+        final int currentFlags = flags;
+        final Collection<Future<Indexes>> futuresSnapshot = collectionOfFutureIndexes;
+        final BooleanSupplier cancelled = () -> isStale(req);
+
+        searchInConstantPoolsView.showWaitCursor();
+        currentFuture = executor.submit(() -> {
             int matchingTypeCount = 0;
-            int patternLength = pattern.length();
+            ArrayList<DelegatingFilterContainer> containers = new ArrayList<>();
 
-            if (patternLength > 0) {
-                try {
-                    for (Future<Indexes> futureIndexes : collectionOfFutureIndexes) {
-                        if (futureIndexes.isDone()) {
-                            Indexes indexes = futureIndexes.get();
-                            HashSet<Container.Entry> matchingEntries = new HashSet<>();
-                            // Find matched entries
-                            filter(indexes, pattern, flags, matchingEntries);
+            try {
+                for (Future<Indexes> futureIndexes : futuresSnapshot) {
+                    if (cancelled.getAsBoolean()) {
+                        return;
+                    }
+                    if (futureIndexes.isDone() && !futureIndexes.isCancelled()) {
+                        Indexes indexes = futureIndexes.get();
+                        HashSet<Container.Entry> matchingEntries = new HashSet<>();
+                        // Find matched entries
+                        filter(indexes, query, currentFlags, matchingEntries, cancelled);
 
-                            if (!matchingEntries.isEmpty()) {
-                                // Search root container with first matching entry
-                                Container.Entry parentEntry = matchingEntries.iterator().next();
-                                Container container = null;
+                        if (cancelled.getAsBoolean()) {
+                            return;
+                        }
 
-                                while (parentEntry.getContainer().getRoot() != null) {
-                                    container = parentEntry.getContainer();
-                                    parentEntry = container.getRoot().getParent();
-                                }
+                        if (!matchingEntries.isEmpty()) {
+                            // Search root container with first matching entry
+                            Container.Entry parentEntry = matchingEntries.iterator().next();
+                            Container container = null;
 
-                                // TODO In a future release, display matching strings, types, inner-types, fields and methods, not only matching files
-                                matchingEntries = getOuterEntries(matchingEntries);
-
-                                matchingTypeCount += matchingEntries.size();
-
-                                // Create a filtered container
-                                delegatingFilterContainers.add(new DelegatingFilterContainer(container, matchingEntries));
+                            while (parentEntry.getContainer().getRoot() != null) {
+                                container = parentEntry.getContainer();
+                                parentEntry = container.getRoot().getParent();
                             }
+
+                            if (container == null) {
+                                continue;
+                            }
+
+                            // TODO In a future release, display matching strings, types, inner-types, fields and methods, not only matching files
+                            matchingEntries = getOuterEntries(matchingEntries, cancelled);
+                            if (cancelled.getAsBoolean()) {
+                                return;
+                            }
+
+                            matchingTypeCount += matchingEntries.size();
+
+                            // Create a filtered container
+                            containers.add(new DelegatingFilterContainer(container, matchingEntries));
                         }
                     }
-                } catch (Exception e) {
-                    assert ExceptionUtil.printStackTrace(e);
                 }
+            } catch (Exception e) {
+                assert ExceptionUtil.printStackTrace(e);
+            }
+
+            if (cancelled.getAsBoolean()) {
+                return;
             }
 
             final int count = matchingTypeCount;
+            final List<DelegatingFilterContainer> snapshot = Collections.unmodifiableList(containers);
 
-            searchInConstantPoolsView.hideWaitCursor();
-            searchInConstantPoolsView.updateTree(delegatingFilterContainers, count);
+            SwingUtilities.invokeLater(() -> {
+                if (isStale(req)) {
+                    return;
+                }
+                delegatingFilterContainers = snapshot;
+                searchInConstantPoolsView.hideWaitCursor();
+                searchInConstantPoolsView.updateTree(snapshot, count);
+            });
         });
     }
 
-    protected HashSet<Container.Entry> getOuterEntries(Set<Container.Entry> matchingEntries) {
+    protected HashSet<Container.Entry> getOuterEntries(Set<Container.Entry> matchingEntries, BooleanSupplier cancelled) {
         HashMap<Container.Entry, Container.Entry> innerTypeEntryToOuterTypeEntry = new HashMap<>();
         HashSet<Container.Entry> matchingOuterEntriesSet = new HashSet<>();
 
         for (Container.Entry entry : matchingEntries) {
+            if (cancelled.getAsBoolean()) {
+                return matchingOuterEntriesSet;
+            }
             TypeFactory typeFactory = TypeFactoryService.getInstance().get(entry);
 
             if (typeFactory != null) {
@@ -154,6 +283,9 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
 
                         // Populate "typeNameToEntry" and "innerTypeNameToOuterTypeName"
                         for (Container.Entry e : entry.getParent().getChildren()) {
+                            if (cancelled.getAsBoolean()) {
+                                return matchingOuterEntriesSet;
+                            }
                             typeFactory = TypeFactoryService.getInstance().get(e);
 
                             if (typeFactory != null) {
@@ -170,6 +302,9 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
 
                         // Search outer type entries and populate "innerTypeEntryToOuterTypeEntry"
                         for (Map.Entry<String, String> e : innerTypeNameToOuterTypeName.entrySet()) {
+                            if (cancelled.getAsBoolean()) {
+                                return matchingOuterEntriesSet;
+                            }
                             Container.Entry innerTypeEntry = typeNameToEntry.get(e.getKey());
 
                             if (innerTypeEntry != null) {
@@ -201,7 +336,7 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
                     }
 
                     matchingOuterEntriesSet.add(outerTypeEntry);
-                } else{
+                } else {
                     matchingOuterEntriesSet.add(entry);
                 }
             }
@@ -210,70 +345,57 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
         return matchingOuterEntriesSet;
     }
 
-    protected void filter(Indexes indexes, String pattern, int flags, Set<Container.Entry> matchingEntries) {
+    protected void filter(Indexes indexes, String pattern, int flags, Set<Container.Entry> matchingEntries, BooleanSupplier cancelled) {
         boolean declarations = ((flags & SearchInConstantPoolsView.SEARCH_DECLARATION) != 0);
         boolean references = ((flags & SearchInConstantPoolsView.SEARCH_REFERENCE) != 0);
 
+        BiFunction<Character, Map<String, Collection>, Map<String, Collection>> typeChar =
+            (c, index) -> matchTypeEntriesWithChar(c, index, cancelled);
+        BiFunction<String, Map<String, Collection>, Map<String, Collection>> typeString =
+            (p, index) -> matchTypeEntriesWithString(p, index, cancelled);
+        BiFunction<Character, Map<String, Collection>, Map<String, Collection>> valueChar =
+            (c, index) -> matchWithChar(c, index, cancelled);
+        BiFunction<String, Map<String, Collection>, Map<String, Collection>> valueString =
+            (p, index) -> matchWithString(p, index, cancelled);
+
         if ((flags & SearchInConstantPoolsView.SEARCH_TYPE) != 0) {
             if (declarations)
-                match(indexes, "typeDeclarations", pattern,
-                      SearchInConstantPoolsController::matchTypeEntriesWithChar,
-                      SearchInConstantPoolsController::matchTypeEntriesWithString, matchingEntries);
+                match(indexes, "typeDeclarations", pattern, typeChar, typeString, matchingEntries, cancelled);
             if (references)
-                match(indexes, "typeReferences", pattern,
-                      SearchInConstantPoolsController::matchTypeEntriesWithChar,
-                      SearchInConstantPoolsController::matchTypeEntriesWithString, matchingEntries);
+                match(indexes, "typeReferences", pattern, typeChar, typeString, matchingEntries, cancelled);
         }
 
         if ((flags & SearchInConstantPoolsView.SEARCH_CONSTRUCTOR) != 0) {
             if (declarations)
-                match(indexes, "constructorDeclarations", pattern,
-                      SearchInConstantPoolsController::matchTypeEntriesWithChar,
-                      SearchInConstantPoolsController::matchTypeEntriesWithString, matchingEntries);
+                match(indexes, "constructorDeclarations", pattern, typeChar, typeString, matchingEntries, cancelled);
             if (references)
-                match(indexes, "constructorReferences", pattern,
-                      SearchInConstantPoolsController::matchTypeEntriesWithChar,
-                      SearchInConstantPoolsController::matchTypeEntriesWithString, matchingEntries);
+                match(indexes, "constructorReferences", pattern, typeChar, typeString, matchingEntries, cancelled);
         }
 
         if ((flags & SearchInConstantPoolsView.SEARCH_METHOD) != 0) {
             if (declarations)
-                match(indexes, "methodDeclarations", pattern,
-                      SearchInConstantPoolsController::matchWithChar,
-                      SearchInConstantPoolsController::matchWithString, matchingEntries);
+                match(indexes, "methodDeclarations", pattern, valueChar, valueString, matchingEntries, cancelled);
             if (references)
-                match(indexes, "methodReferences", pattern,
-                      SearchInConstantPoolsController::matchWithChar,
-                      SearchInConstantPoolsController::matchWithString, matchingEntries);
+                match(indexes, "methodReferences", pattern, valueChar, valueString, matchingEntries, cancelled);
         }
 
         if ((flags & SearchInConstantPoolsView.SEARCH_FIELD) != 0) {
             if (declarations)
-                match(indexes, "fieldDeclarations", pattern,
-                      SearchInConstantPoolsController::matchWithChar,
-                      SearchInConstantPoolsController::matchWithString, matchingEntries);
+                match(indexes, "fieldDeclarations", pattern, valueChar, valueString, matchingEntries, cancelled);
             if (references)
-                match(indexes, "fieldReferences", pattern,
-                      SearchInConstantPoolsController::matchWithChar,
-                      SearchInConstantPoolsController::matchWithString, matchingEntries);
+                match(indexes, "fieldReferences", pattern, valueChar, valueString, matchingEntries, cancelled);
         }
 
         if ((flags & SearchInConstantPoolsView.SEARCH_STRING) != 0) {
             if (declarations || references)
-                match(indexes, "strings", pattern,
-                      SearchInConstantPoolsController::matchWithChar,
-                      SearchInConstantPoolsController::matchWithString, matchingEntries);
+                match(indexes, "strings", pattern, valueChar, valueString, matchingEntries, cancelled);
         }
 
         if ((flags & SearchInConstantPoolsView.SEARCH_MODULE) != 0) {
             if (declarations)
-                match(indexes, "javaModuleDeclarations", pattern,
-                        SearchInConstantPoolsController::matchWithChar,
-                        SearchInConstantPoolsController::matchWithString, matchingEntries);
+                match(indexes, "javaModuleDeclarations", pattern, valueChar, valueString, matchingEntries, cancelled);
             if (references)
-                match(indexes, "javaModuleReferences", pattern,
-                        SearchInConstantPoolsController::matchWithChar,
-                        SearchInConstantPoolsController::matchWithString, matchingEntries);
+                match(indexes, "javaModuleReferences", pattern, valueChar, valueString, matchingEntries, cancelled);
         }
     }
 
@@ -281,11 +403,11 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
     protected void match(Indexes indexes, String indexName, String pattern,
                          BiFunction<Character, Map<String, Collection>, Map<String, Collection>> matchWithCharFunction,
                          BiFunction<String, Map<String, Collection>, Map<String, Collection>> matchWithStringFunction,
-                         Set<Container.Entry> matchingEntries) {
+                         Set<Container.Entry> matchingEntries, BooleanSupplier cancelled) {
         int patternLength = pattern.length();
 
-        if (patternLength > 0) {
-            String key = String.valueOf(indexes.hashCode()) + "***" + indexName + "***" + pattern;
+        if ((patternLength > 0) && !cancelled.getAsBoolean()) {
+            String key = buildCacheKey(indexes.getVersion(), indexName, pattern);
             Map<String, Collection> matchedEntries = cache.get(key);
 
             if (matchedEntries == null) {
@@ -295,22 +417,22 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
                     if (patternLength == 1) {
                         matchedEntries = matchWithCharFunction.apply(pattern.charAt(0), index);
                     } else {
-                        String lastKey = key.substring(0, key.length() - 1);
+                        String lastKey = getPrefixCacheKey(key);
                         Map<String, Collection> lastMatchedTypes = cache.get(lastKey);
-                        if (lastMatchedTypes != null) {
-                            matchedEntries = matchWithStringFunction.apply(pattern, lastMatchedTypes);
-                        } else {
-                            matchedEntries = matchWithStringFunction.apply(pattern, index);
-                        }
+                        matchedEntries = matchWithStringFunction.apply(pattern, (lastMatchedTypes != null) ? lastMatchedTypes : index);
+                    }
+
+                    if (!cancelled.getAsBoolean() && matchedEntries != null) {
+                        cache.put(key, matchedEntries);
                     }
                 }
-
-                // Cache matchingEntries
-                cache.put(key, matchedEntries);
             }
 
-            if (matchedEntries != null) {
+            if ((matchedEntries != null) && !cancelled.getAsBoolean()) {
                 for (Collection<Container.Entry> entries : matchedEntries.values()) {
+                    if (cancelled.getAsBoolean()) {
+                        return;
+                    }
                     matchingEntries.addAll(entries);
                 }
             }
@@ -318,12 +440,20 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
     }
 
     protected static Map<String, Collection> matchTypeEntriesWithChar(char c, Map<String, Collection> index) {
+        return matchTypeEntriesWithChar(c, index, () -> false);
+    }
+
+    protected static Map<String, Collection> matchTypeEntriesWithChar(char c, Map<String, Collection> index, BooleanSupplier cancelled) {
         if ((c == '*') || (c == '?')) {
             return index;
         } else {
             Map<String, Collection> map = new HashMap<>();
+            int counter = 0;
 
             for (String typeName : index.keySet()) {
+                if (((++counter) & 0xFF) == 0 && cancelled.getAsBoolean()) {
+                    return map;
+                }
                 // Search last package separator
                 int lastPackageSeparatorIndex = typeName.lastIndexOf('/') + 1;
                 int lastTypeNameSeparatorIndex = typeName.lastIndexOf('$') + 1;
@@ -339,10 +469,18 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
     }
 
     protected static Map<String, Collection> matchTypeEntriesWithString(String pattern, Map<String, Collection> index) {
+        return matchTypeEntriesWithString(pattern, index, () -> false);
+    }
+
+    protected static Map<String, Collection> matchTypeEntriesWithString(String pattern, Map<String, Collection> index, BooleanSupplier cancelled) {
         Pattern p = createPattern(pattern);
         Map<String, Collection> map = new HashMap<>();
+        int counter = 0;
 
         for (String typeName : index.keySet()) {
+            if (((++counter) & 0xFF) == 0 && cancelled.getAsBoolean()) {
+                return map;
+            }
             // Search last package separator
             int lastPackageSeparatorIndex = typeName.lastIndexOf('/') + 1;
             int lastTypeNameSeparatorIndex = typeName.lastIndexOf('$') + 1;
@@ -357,12 +495,20 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
     }
 
     protected static Map<String, Collection> matchWithChar(char c, Map<String, Collection> index) {
+        return matchWithChar(c, index, () -> false);
+    }
+
+    protected static Map<String, Collection> matchWithChar(char c, Map<String, Collection> index, BooleanSupplier cancelled) {
         if ((c == '*') || (c == '?')) {
             return index;
         } else {
             Map<String, Collection> map = new HashMap<>();
+            int counter = 0;
 
             for (String key : index.keySet()) {
+                if (((++counter) & 0xFF) == 0 && cancelled.getAsBoolean()) {
+                    return map;
+                }
                 if (!key.isEmpty() && (key.charAt(0) == c)) {
                     map.put(key, index.get(key));
                 }
@@ -373,10 +519,18 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
     }
 
     protected static Map<String, Collection> matchWithString(String pattern, Map<String, Collection> index) {
+        return matchWithString(pattern, index, () -> false);
+    }
+
+    protected static Map<String, Collection> matchWithString(String pattern, Map<String, Collection> index, BooleanSupplier cancelled) {
         Pattern p = createPattern(pattern);
         Map<String, Collection> map = new HashMap<>();
+        int counter = 0;
 
         for (String key : index.keySet()) {
+            if (((++counter) & 0xFF) == 0 && cancelled.getAsBoolean()) {
+                return map;
+            }
             if (p.matcher(key).matches()) {
                 map.put(key, index.get(key));
             }
@@ -450,25 +604,14 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
                 sbPattern.append('M');
 
             // TODO In a future release, add 'highlightScope' to display search results in correct type and inner-type
-            // def type = TypeFactoryService.instance.get(entry)?.make(api, entry, null)
-            // if (type) {
-            //     sbPattern.append('&highlightScope=')
-            //     sbPattern.append(type.name)
-            //
-            //     def query = sbPattern.toString()
-            //     def outerPath = UriUtil.getOuterPath(collectionOfFutureIndexes, entry, type)
-            //
-            //     openClosure(new URI(entry.uri.scheme, entry.uri.host, outerPath, query, null))
-            // } else {
-                String query = sbPattern.toString();
-                URI u = entry.getUri();
+            String query = sbPattern.toString();
+            URI u = entry.getUri();
 
-                try {
-                    openCallback.accept(new URI(u.getScheme(), u.getHost(), u.getPath(), query, null));
-                } catch (URISyntaxException e) {
-                    assert ExceptionUtil.printStackTrace(e);
-                }
-            // }
+            try {
+                openCallback.accept(new URI(u.getScheme(), u.getHost(), u.getPath(), query, null));
+            } catch (URISyntaxException e) {
+                assert ExceptionUtil.printStackTrace(e);
+            }
         }
     }
 
@@ -476,7 +619,12 @@ public class SearchInConstantPoolsController implements IndexesChangeListener {
     public void indexesChanged(Collection<Future<Indexes>> collectionOfFutureIndexes) {
         if (searchInConstantPoolsView.isVisible()) {
             // Update the list of containers
-            this.collectionOfFutureIndexes = collectionOfFutureIndexes;
+            this.collectionOfFutureIndexes = snapshot(collectionOfFutureIndexes);
+            long version = Indexes.collectionVersion(this.collectionOfFutureIndexes);
+            if (version != indexesVersion) {
+                cache.clear();
+                indexesVersion = version;
+            }
             // And refresh
             updateTree(searchInConstantPoolsView.getPattern(), searchInConstantPoolsView.getFlags());
         }

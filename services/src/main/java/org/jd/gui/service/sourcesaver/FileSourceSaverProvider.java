@@ -35,6 +35,9 @@ public class FileSourceSaverProvider extends AbstractSourceSaverProvider {
 
     @Override
     public void saveContent(API api, SourceSaver.Controller controller, SourceSaver.Listener listener, Path rootPath, Path path, Container.Entry entry) {
+        if (controller.isCancelled()) {
+            return;
+        }
         listener.pathSaved(path);
 
         try (InputStream is = entry.getInputStream()) {

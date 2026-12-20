@@ -26,6 +26,9 @@ public class ZipFileSourceSaverProvider extends DirectorySourceSaverProvider {
 
     @Override
     public void save(API api, SourceSaver.Controller controller, SourceSaver.Listener listener, Path rootPath, Container.Entry entry) {
+        if (controller.isCancelled()) {
+            return;
+        }
         try {
             String sourcePath = getSourcePath(entry);
             Path path = rootPath.resolve(sourcePath);

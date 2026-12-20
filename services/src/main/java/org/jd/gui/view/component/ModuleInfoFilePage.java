@@ -45,34 +45,37 @@ public class ModuleInfoFilePage extends ClassFilePage {
     }
 
     @Override
-    public void decompile(Map<String, String> preferences) {
+    protected TypePageData computeDecompilation(Container.Entry targetEntry, Map<String, String> preferences) {
+        TypePageData data = new TypePageData();
         try {
-            // Clear ...
-            clearHyperlinks();
-            clearLineNumbers();
-            typeDeclarations.clear();
-
             // Init preferences
             boolean unicodeEscape = getPreferenceValue(preferences, ESCAPE_UNICODE_CHARACTERS, false);
 
             // Init loader
-            ContainerLoader loader = new ContainerLoader(entry);
+            ContainerLoader loader = new ContainerLoader(targetEntry);
 
             // Init printer
-            ModuleInfoFilePrinter printer = new ModuleInfoFilePrinter();
+            ModuleInfoDataPrinter printer = new ModuleInfoDataPrinter(data);
             printer.setUnicodeEscape(unicodeEscape);
 
             // Format internal name
-            String entryPath = entry.getPath();
+            String entryPath = targetEntry.getPath();
             assert entryPath.endsWith(".class");
             String entryInternalName = entryPath.substring(0, entryPath.length() - 6); // 6 = ".class".length()
 
             // Decompile class file
-            DECOMPILER.decompile(loader, printer, entryInternalName);
+            new org.jd.core.v1.ClassFileToJavaSourceDecompiler().decompile(loader, printer, entryInternalName);
+
+            TypePageData.initLineNumbersFromText(data.text, data);
+            data.lineNumbersEnabled = true;
         } catch (Throwable t) {
             assert ExceptionUtil.printStackTrace(t);
-            setText("// INTERNAL ERROR //");
+            data = new TypePageData();
+            data.text = "// INTERNAL ERROR //";
+            data.lineNumbersEnabled = true;
+            data.maxLineNumber = 1;
         }
+        return data;
     }
 
     @Override
@@ -265,36 +268,41 @@ public class ModuleInfoFilePage extends ClassFilePage {
         }
     }
 
-    public class ModuleInfoFilePrinter extends StringBuilderPrinter {
-        protected HashMap<String, ReferenceData> referencesCache = new HashMap<>();
+    protected static class ModuleInfoDataPrinter extends StringBuilderPrinter {
+        protected final TypePageData data;
+        protected HashMap<String, TypePage.ReferenceData> referencesCache = new HashMap<>();
+
+        public ModuleInfoDataPrinter(TypePageData data) {
+            this.data = data;
+        }
 
         @Override
         public void start(int maxLineNumber, int majorVersion, int minorVersion) {}
 
         @Override
         public void end() {
-            setText(stringBuffer.toString());
-            initLineNumbers();
+            data.text = stringBuffer.toString();
         }
 
         @Override
         public void printDeclaration(int type, String internalTypeName, String name, String descriptor) {
-            declarations.put(internalTypeName, new TypePage.DeclarationData(stringBuffer.length(), name.length(), internalTypeName, name, descriptor));
+            data.declarations.put(internalTypeName, new TypePage.DeclarationData(stringBuffer.length(), name.length(), internalTypeName, name, descriptor));
             super.printDeclaration(type, internalTypeName, name, descriptor);
         }
 
         @Override
         public void printReference(int type, String internalTypeName, String name, String descriptor, String ownerInternalName) {
             String key = (type == MODULE) ? name : internalTypeName;
-            ReferenceData reference = referencesCache.get(key);
+            TypePage.ReferenceData reference = referencesCache.get(key);
 
             if (reference == null) {
                 reference = new ModuleInfoReferenceData(type, internalTypeName, name, descriptor, ownerInternalName);
                 referencesCache.put(key, reference);
-                references.add(reference);
+                data.references.add(reference);
             }
 
-            addHyperlink(new HyperlinkReferenceData(stringBuffer.length(), name.length(), reference));
+            HyperlinkReferenceData hyperlink = new HyperlinkReferenceData(stringBuffer.length(), name.length(), reference);
+            data.hyperlinks.put(hyperlink.startPosition, hyperlink);
             super.printReference(type, internalTypeName, name, descriptor, ownerInternalName);
         }
     }

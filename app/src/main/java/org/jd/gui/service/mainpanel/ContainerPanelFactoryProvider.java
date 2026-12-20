@@ -31,24 +31,28 @@ import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class ContainerPanelFactoryProvider implements PanelFactory {
+    protected static final AtomicLong INDEX_VERSION = new AtomicLong();
     protected static final String[] TYPES = { "default" };
 
-	@Override public String[] getTypes() { return TYPES; }
+    @Override public String[] getTypes() { return TYPES; }
 
     @Override
     @SuppressWarnings("unchecked")
     public <T extends JComponent & UriGettable> T make(API api, Container container) {
         return (T)new ContainerPanel(api, container);
-	}
+    }
 
-    protected class ContainerPanel extends TreeTabbedPanel implements ContentIndexable, SourcesSavable {
+    protected class ContainerPanel extends TreeTabbedPanel implements ContentIndexable, SourcesSavable, org.jd.gui.api.feature.Disposable {
+        protected Container container;
         protected Container.Entry entry;
 
         public ContainerPanel(API api, Container container) {
             super(api, container.getRoot().getParent().getUri());
 
+            this.container = container;
             this.entry = container.getRoot().getParent();
 
             DefaultMutableTreeNode root = new DefaultMutableTreeNode();
@@ -61,6 +65,17 @@ public class ContainerPanelFactoryProvider implements PanelFactory {
             }
 
             tree.setModel(new DefaultTreeModel(root));
+        }
+
+        @Override
+        public void dispose() {
+            Object future = getClientProperty("indexes");
+            if (future instanceof java.util.concurrent.Future) {
+                ((java.util.concurrent.Future<?>)future).cancel(true);
+            }
+            putClientProperty("disposed", Boolean.TRUE);
+            super.dispose();
+            container.dispose();
         }
 
         // --- ContentIndexable --- //
@@ -80,7 +95,18 @@ public class ContainerPanelFactoryProvider implements PanelFactory {
             }
 
             // To prevent memory leaks, return an index without the 'populate' behaviour
-            return name -> map.get(name);
+            final long version = INDEX_VERSION.incrementAndGet();
+            return new Indexes() {
+                @Override
+                public Map<String, Collection> getIndex(String name) {
+                    return map.get(name);
+                }
+
+                @Override
+                public long getVersion() {
+                    return version;
+                }
+            };
         }
 
         // --- SourcesSavable --- //

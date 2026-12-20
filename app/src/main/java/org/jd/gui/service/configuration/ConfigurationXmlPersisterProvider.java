@@ -67,13 +67,13 @@ public class ConfigurationXmlPersisterProvider implements ConfigurationPersister
 
     @Override
     public Configuration load() {
-        // Default values
-        Dimension screenSize = Toolkit.getDefaultToolkit().getScreenSize();
-
-        int w = (screenSize.width>Constants.DEFAULT_WIDTH) ? Constants.DEFAULT_WIDTH : screenSize.width;
-        int h = (screenSize.height>Constants.DEFAULT_HEIGHT) ? Constants.DEFAULT_HEIGHT : screenSize.height;
-        int x = (screenSize.width-w)/2;
-        int y = (screenSize.height-h)/2;
+        // Default values：以当前主屏可用区域为上限，默认 1000x700 居中
+        java.awt.Rectangle defaultBounds = org.jd.gui.util.swing.WindowGeometry.createDefaultWindowBounds(
+                Constants.DEFAULT_WIDTH, Constants.DEFAULT_HEIGHT);
+        int x = defaultBounds.x;
+        int y = defaultBounds.y;
+        int w = defaultBounds.width;
+        int h = defaultBounds.height;
 
         Configuration config = new Configuration();
         config.setMainWindowLocation(new Point(x, y));
@@ -162,12 +162,14 @@ public class ConfigurationXmlPersisterProvider implements ConfigurationPersister
                 }
                 config.setRecentFiles(recentFiles);
 
-                if ((x >= 0) && (y >= 0) && (x + w < screenSize.width) && (y + h < screenSize.height)) {
-                    // Update preferences
-                    config.setMainWindowLocation(new Point(x, y));
-                    config.setMainWindowSize(new Dimension(w, h));
-                    config.setMainWindowMaximize(maximize);
-                }
+                java.util.List<java.awt.Rectangle> screens = org.jd.gui.util.swing.WindowGeometry.getAvailableScreenBounds();
+                java.awt.Rectangle normalized = org.jd.gui.util.swing.WindowGeometry.normalizeWindowBounds(
+                    new java.awt.Rectangle(x, y, w, h), screens,
+                    Constants.DEFAULT_WIDTH, Constants.DEFAULT_HEIGHT,
+                    Constants.MINIMAL_WIDTH, Constants.MINIMAL_HEIGHT);
+                config.setMainWindowLocation(normalized.getLocation());
+                config.setMainWindowSize(normalized.getSize());
+                config.setMainWindowMaximize(maximize);
 
                 reader.close();
             } catch (Exception e) {

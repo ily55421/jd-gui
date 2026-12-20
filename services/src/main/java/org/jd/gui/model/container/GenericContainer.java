@@ -22,15 +22,19 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class GenericContainer implements Container {
     protected static final long TIMESTAMP = System.currentTimeMillis();
-
-    protected static long tmpFileCounter = 0;
+    protected static final AtomicLong TMP_FILE_COUNTER = new AtomicLong();
 
     protected API api;
     protected int rootNameCount;
     protected Container.Entry root;
+    protected final List<FileSystem> ownedFileSystems = new ArrayList<>();
+    protected final List<Path> temporaryFiles = new ArrayList<>();
+    protected volatile boolean disposed = false;
 
     public GenericContainer(API api, Container.Entry parentEntry, Path rootPath) {
         try {
@@ -43,6 +47,14 @@ public class GenericContainer implements Container {
                     return new Entry(parent, fsPath, null);
                 }
             };
+
+            // 顶层归档容器负责关闭自己从 FileSystem 层创建的 ZIP 文件系统
+            if (!(parentEntry.getContainer() instanceof GenericContainer)) {
+                FileSystem fs = rootPath.getFileSystem();
+                if ((fs != null) && (fs != FileSystems.getDefault())) {
+                    registerOwnedFileSystem(fs, null);
+                }
+            }
         } catch (URISyntaxException e) {
             assert ExceptionUtil.printStackTrace(e);
         }
@@ -51,13 +63,75 @@ public class GenericContainer implements Container {
     public String getType() { return "generic"; }
     public Container.Entry getRoot() { return root; }
 
+    protected GenericContainer topContainer() {
+        Container current = this;
+        Container.Entry parent = root.getParent();
+
+        while (parent != null) {
+            Container parentContainer = parent.getContainer();
+            if ((parentContainer instanceof GenericContainer) && (parentContainer != current)) {
+                current = parentContainer;
+                Container.Entry parentRoot = parentContainer.getRoot();
+                parent = (parentRoot == null) ? null : parentRoot.getParent();
+            } else {
+                break;
+            }
+        }
+
+        return (GenericContainer) current;
+    }
+
+    protected synchronized void registerOwnedFileSystem(FileSystem fileSystem, Path temporaryFile) {
+        if ((fileSystem != null) && !ownedFileSystems.contains(fileSystem)) {
+            ownedFileSystems.add(fileSystem);
+        }
+        if ((temporaryFile != null) && !temporaryFiles.contains(temporaryFile)) {
+            temporaryFiles.add(temporaryFile);
+        }
+    }
+
+    @Override
+    public void dispose() {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+
+        List<FileSystem> fileSystems;
+        List<Path> files;
+        synchronized (this) {
+            fileSystems = new ArrayList<>(ownedFileSystems);
+            files = new ArrayList<>(temporaryFiles);
+            ownedFileSystems.clear();
+            temporaryFiles.clear();
+        }
+
+        for (FileSystem fileSystem : fileSystems) {
+            try {
+                if ((fileSystem != null) && fileSystem.isOpen()) {
+                    fileSystem.close();
+                }
+            } catch (IOException e) {
+                assert ExceptionUtil.printStackTrace(e);
+            }
+        }
+
+        for (Path path : files) {
+            try {
+                Files.deleteIfExists(path);
+            } catch (IOException e) {
+                assert ExceptionUtil.printStackTrace(e);
+            }
+        }
+    }
+
     protected class Entry implements Container.Entry {
         protected Container.Entry parent;
         protected Path fsPath;
         protected String strPath;
         protected URI uri;
-        protected Boolean isDirectory;
-        protected Collection<Container.Entry> children;
+        protected volatile Boolean isDirectory;
+        protected volatile Collection<Container.Entry> children;
 
         public Entry(Container.Entry parent, Path fsPath, URI uri) {
             this.parent = parent;
@@ -96,7 +170,7 @@ public class GenericContainer implements Container {
 
                     int strPathLength = strPath.length();
 
-                    if ((strPathLength > 0) && strPath.charAt(strPathLength-1) == '/') {
+                    if ((strPathLength > 0) && (strPath.charAt(strPathLength-1) == '/')) {
                         // Cut last separator
                         strPath = strPath.substring(0, strPathLength-1);
                     }
@@ -131,18 +205,28 @@ public class GenericContainer implements Container {
         }
 
         public Collection<Container.Entry> getChildren() {
-            if (children == null) {
-                try {
-                    if (Files.isDirectory(fsPath)) {
-                        children = loadChildrenFromDirectoryEntry();
-                    } else {
-                        children = loadChildrenFromFileEntry();
+            Collection<Container.Entry> result = children;
+
+            if (result == null) {
+                synchronized (this) {
+                    result = children;
+                    if (result == null) {
+                        try {
+                            if (Files.isDirectory(fsPath)) {
+                                result = loadChildrenFromDirectoryEntry();
+                            } else {
+                                result = loadChildrenFromFileEntry();
+                            }
+                        } catch (Throwable e) {
+                            assert ExceptionUtil.printStackTrace(e);
+                            result = Collections.emptyList();
+                        }
+                        children = result;
                     }
-                } catch (IOException e) {
-                    assert ExceptionUtil.printStackTrace(e);
                 }
             }
-            return children;
+
+            return result;
         }
 
         protected Collection<Container.Entry> loadChildrenFromDirectoryEntry() throws IOException {
@@ -162,34 +246,64 @@ public class GenericContainer implements Container {
         }
 
         protected Collection<Container.Entry> loadChildrenFromFileEntry() throws IOException {
-            StringBuilder suffix = new StringBuilder(".").append(TIMESTAMP).append('.').append(tmpFileCounter++).append('.').append(fsPath.getFileName().toString());
+            StringBuilder suffix = new StringBuilder(".").append(TIMESTAMP).append('.').append(TMP_FILE_COUNTER.getAndIncrement()).append('.').append(fsPath.getFileName().toString());
             File tmpFile = File.createTempFile("jd-gui.tmp.", suffix.toString());
             Path tmpPath = Paths.get(tmpFile.toURI());
+            FileSystem subFileSystem = null;
 
-            tmpFile.delete();
-            tmpFile.deleteOnExit();
-            Files.copy(fsPath, tmpPath);
+            try {
+                tmpFile.delete();
+                Files.copy(fsPath, tmpPath, StandardCopyOption.REPLACE_EXISTING);
+                subFileSystem = FileSystems.newFileSystem(tmpPath, null);
 
-            FileSystem subFileSystem = FileSystems.newFileSystem(tmpPath, null);
+                if (subFileSystem != null) {
+                    GenericContainer top = topContainer();
+                    top.registerOwnedFileSystem(subFileSystem, tmpPath);
 
-            if (subFileSystem != null) {
-                Iterator<Path> rootDirectories = subFileSystem.getRootDirectories().iterator();
+                    Iterator<Path> rootDirectories = subFileSystem.getRootDirectories().iterator();
 
-                if (rootDirectories.hasNext()) {
-                    Path rootPath = rootDirectories.next();
-                    ContainerFactory containerFactory = api.getContainerFactory(rootPath);
+                    if (rootDirectories.hasNext()) {
+                        Path rootPath = rootDirectories.next();
+                        ContainerFactory containerFactory = api.getContainerFactory(rootPath);
 
-                    if (containerFactory != null) {
-                        Container container = containerFactory.make(api, this, rootPath);
+                        if (containerFactory != null) {
+                            Container container = containerFactory.make(api, this, rootPath);
 
-                        if (container != null) {
-                            return container.getRoot().getChildren();
+                            if (container != null) {
+                                return container.getRoot().getChildren();
+                            }
                         }
                     }
                 }
+
+                // 未能创建嵌套容器：立即关闭并清理临时文件
+                if (subFileSystem != null) {
+                    try {
+                        subFileSystem.close();
+                    } catch (IOException e) {
+                        assert ExceptionUtil.printStackTrace(e);
+                    }
+                }
+                Files.deleteIfExists(tmpPath);
+            } catch (Throwable t) {
+                if (subFileSystem != null) {
+                    try {
+                        subFileSystem.close();
+                    } catch (IOException e) {
+                        assert ExceptionUtil.printStackTrace(e);
+                    }
+                }
+                try {
+                    Files.deleteIfExists(tmpPath);
+                } catch (IOException e) {
+                    assert ExceptionUtil.printStackTrace(e);
+                }
+                if (t instanceof IOException) {
+                    throw (IOException)t;
+                }
+                assert ExceptionUtil.printStackTrace(t);
             }
 
-            tmpFile.delete();
             return Collections.emptyList();
         }
     }

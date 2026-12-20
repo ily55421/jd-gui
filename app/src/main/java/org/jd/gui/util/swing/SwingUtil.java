@@ -185,4 +185,34 @@ public class SwingUtil {
         action.putValue(Action.SHORT_DESCRIPTION, shortDescription);
         return action;
     }
+
+    /**
+     * 在 pack() 之后设置合理的最小尺寸，并将对话框限制在当前屏幕可用区域内。
+     */
+    public static void applyMinimumSizeAfterPack(JDialog dialog, Component parent, int minWidth, int minHeight) {
+        Rectangle available = WindowGeometry.getAvailableBoundsFor(parent);
+        int maxWidth = Math.max(200, available.width - 20);
+        int maxHeight = Math.max(150, available.height - 20);
+
+        int width = Math.min(dialog.getWidth(), maxWidth);
+        int height = Math.min(dialog.getHeight(), maxHeight);
+        dialog.setSize(width, height);
+        dialog.setMinimumSize(new Dimension(
+            Math.min(minWidth, maxWidth),
+            Math.min(minHeight, maxHeight)));
+
+        // 如果对话框超出可用区域，则调整位置使其可见
+        Point location = dialog.getLocation();
+        int x = Math.max(available.x, Math.min(location.x, available.x + available.width - width));
+        int y = Math.max(available.y, Math.min(location.y, available.y + available.height - height));
+
+        if (parent != null && parent.isDisplayable()) {
+            dialog.setLocationRelativeTo(parent);
+            location = dialog.getLocation();
+            x = Math.max(available.x, Math.min(location.x, available.x + available.width - width));
+            y = Math.max(available.y, Math.min(location.y, available.y + available.height - height));
+        }
+
+        dialog.setLocation(x, y);
+    }
 }

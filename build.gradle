@@ -1,6 +1,8 @@
 buildscript {
     repositories {
-        jcenter()
+        // jcenter() 已停止维护，优先使用 Maven Central 与可用镜像
+        maven { url 'https://maven.aliyun.com/repository/public' }
+        mavenCentral()
     }
     dependencies {
         classpath 'com.netflix.nebula:gradle-ospackage-plugin:5.3.0'    // RPM & DEB support
@@ -31,7 +33,8 @@ allprojects {
     }
 
     repositories {
-        jcenter()
+        maven { url 'https://maven.aliyun.com/repository/public' }
+        mavenCentral()
     }
 
     configurations {
@@ -184,5 +187,18 @@ distributions {
     osxDistZip.dependsOn 'proguard'
 }
 
-build.finalizedBy buildDeb
-build.finalizedBy buildRpm
+// 打包任务与实际构建解耦：日常 build/test 不再隐式制作 DEB/RPM 安装包
+task packageLinux(dependsOn: ['buildDeb', 'buildRpm']) {
+    group = 'distribution'
+    description = 'Build Linux DEB and RPM packages'
+}
+
+task packageWindows(dependsOn: ['windowsDistZip']) {
+    group = 'distribution'
+    description = 'Build Windows distribution archive'
+}
+
+task packageAll(dependsOn: ['packageLinux', 'packageWindows']) {
+    group = 'distribution'
+    description = 'Build all platform packages'
+}

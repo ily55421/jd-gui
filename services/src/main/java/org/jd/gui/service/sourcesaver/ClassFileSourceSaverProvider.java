@@ -63,6 +63,9 @@ public class ClassFileSourceSaverProvider extends AbstractSourceSaverProvider {
 
     @Override
     public void saveContent(API api, Controller controller, Listener listener, Path rootPath, Path path, Container.Entry entry) {
+        if (controller.isCancelled()) {
+            return;
+        }
         try {
             // Call listener
             if (path.toString().indexOf('$') == -1) {

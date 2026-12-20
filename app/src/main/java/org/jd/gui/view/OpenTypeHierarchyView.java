@@ -12,15 +12,15 @@ import org.jd.gui.api.model.Container;
 import org.jd.gui.api.model.Indexes;
 import org.jd.gui.api.model.TreeNodeData;
 import org.jd.gui.api.model.Type;
+import org.jd.gui.spi.TypeFactory;
 import org.jd.gui.util.exception.ExceptionUtil;
 import org.jd.gui.util.function.TriConsumer;
 import org.jd.gui.util.swing.SwingUtil;
+import org.jd.gui.util.swing.UiTokens;
 import org.jd.gui.view.component.Tree;
 import org.jd.gui.view.renderer.TreeNodeRenderer;
 
 import javax.swing.*;
-import javax.swing.event.TreeExpansionEvent;
-import javax.swing.event.TreeExpansionListener;
 import javax.swing.tree.DefaultMutableTreeNode;
 import javax.swing.tree.DefaultTreeModel;
 import javax.swing.tree.TreePath;
@@ -29,20 +29,27 @@ import java.awt.event.*;
 import java.util.*;
 import java.util.List;
 import java.util.concurrent.Future;
+import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 
 public class OpenTypeHierarchyView {
     protected static final ImageIcon ROOT_CLASS_ICON = new ImageIcon(OpenTypeHierarchyView.class.getClassLoader().getResource("org/jd/gui/images/generate_class.png"));
     protected static final ImageIcon ROOT_INTERFACE_ICON = new ImageIcon(OpenTypeHierarchyView.class.getClassLoader().getResource("org/jd/gui/images/generate_int.png"));
 
+    public static final int MAX_HIERARCHY_NODES = 500;
+    public static final int MAX_HIERARCHY_DEPTH = 32;
+
     protected static final TreeNodeComparator TREE_NODE_COMPARATOR = new TreeNodeComparator();
 
     protected API api;
-    protected Collection<Future<Indexes>> collectionOfFutureIndexes;
 
     protected JDialog openTypeHierarchyDialog;
     protected Tree openTypeHierarchyTree;
 
     protected TriConsumer<Point, Collection<Container.Entry>, String> selectedTypeCallback;
+    protected BiConsumer<Container.Entry, String> reloadCallback;
+    protected Container.Entry currentEntry;
+    protected String currentTypeName;
 
     public OpenTypeHierarchyView(API api, JFrame mainFrame, TriConsumer<Point, Collection<Container.Entry>, String> selectedTypeCallback) {
         this.api = api;
@@ -50,9 +57,10 @@ public class OpenTypeHierarchyView {
         // Build GUI
         SwingUtil.invokeLater(() -> {
             openTypeHierarchyDialog = new JDialog(mainFrame, "Hierarchy Type", false);
+            openTypeHierarchyDialog.setResizable(true);
 
             JPanel panel = new JPanel();
-            panel.setBorder(BorderFactory.createEmptyBorder(15, 15, 15, 15));
+            panel.setBorder(UiTokens.dialogBorder());
             panel.setLayout(new BorderLayout());
             openTypeHierarchyDialog.add(panel);
 
@@ -66,46 +74,27 @@ public class OpenTypeHierarchyView {
                     }
                 }
             });
-            openTypeHierarchyTree.addTreeExpansionListener(new TreeExpansionListener() {
-                @Override public void treeExpanded(TreeExpansionEvent e) {
-                    TreeNode node = (TreeNode)e.getPath().getLastPathComponent();
-                    // Expand node and find the first leaf
-                    while (node.getChildCount() > 0) {
-                        if (((DefaultMutableTreeNode)node.getChildAt(0)).getUserObject() == null) {
-                            // Remove dummy node and create children
-                            populateTreeNode(node, null);
-                        }
-                        if (node.getChildCount() != 1) {
-                            break;
-                        }
-                        node = ((TreeNode)node.getChildAt(0));
-                    }
-                    DefaultTreeModel model = (DefaultTreeModel)openTypeHierarchyTree.getModel();
-                    model.reload((TreeNode)e.getPath().getLastPathComponent());
-                    openTypeHierarchyTree.setSelectionPath(new TreePath(node.getPath()));
-                }
-                @Override public void treeCollapsed(TreeExpansionEvent e) {}
-            });
             openTypeHierarchyTree.addKeyListener(new KeyAdapter() {
                 @Override public void keyPressed(KeyEvent e) {
                     if (e.getKeyCode() == KeyEvent.VK_F4) {
                         TreeNode node = (TreeNode)openTypeHierarchyTree.getLastSelectedPathComponent();
-                        if (node != null) {
-                            updateTree(node.entry, node.typeName);
+                        if ((node != null) && (reloadCallback != null)) {
+                            reloadCallback.accept(node.entry, node.typeName);
                         }
                     }
                 }
             });
 
-            JScrollPane openTypeHierarchyScrollPane = new JScrollPane(openTypeHierarchyTree);
-            openTypeHierarchyScrollPane.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
-            openTypeHierarchyScrollPane.setPreferredSize(new Dimension(400, 150));
-            panel.add(openTypeHierarchyScrollPane, BorderLayout.CENTER);
+            JScrollPane scrollPane = new JScrollPane(openTypeHierarchyTree);
+            // 长类型/包名可横向滚动查看
+            scrollPane.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED);
+            scrollPane.setPreferredSize(new Dimension(600, 280));
+            panel.add(scrollPane, BorderLayout.CENTER);
 
             // Buttons "Open" and "Cancel"
             Box vbox = Box.createVerticalBox();
             panel.add(vbox, BorderLayout.SOUTH);
-            vbox.add(Box.createVerticalStrut(25));
+            vbox.add(Box.createVerticalStrut(UiTokens.SPACE_MD));
             Box hbox = Box.createHorizontalBox();
             vbox.add(hbox);
             hbox.add(Box.createHorizontalGlue());
@@ -113,7 +102,7 @@ public class OpenTypeHierarchyView {
             hbox.add(openTypeHierarchyOpenButton);
             openTypeHierarchyOpenButton.setEnabled(false);
             openTypeHierarchyOpenButton.addActionListener(e -> onTypeSelected());
-            hbox.add(Box.createHorizontalStrut(5));
+            hbox.add(Box.createHorizontalStrut(UiTokens.SPACE_XS));
             JButton openTypeHierarchyCancelButton = new JButton("Cancel");
             hbox.add(openTypeHierarchyCancelButton);
             Action openTypeHierarchyCancelActionListener = new AbstractAction() {
@@ -135,66 +124,67 @@ public class OpenTypeHierarchyView {
             rootPane.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT).put(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), "OpenTypeHierarchyView.cancel");
             rootPane.getActionMap().put("OpenTypeHierarchyView.cancel", openTypeHierarchyCancelActionListener);
 
-            openTypeHierarchyDialog.setMinimumSize(openTypeHierarchyDialog.getSize());
-
-            // Prepare to display
+            // Prepare to display：先 pack() 再设置最小尺寸
             openTypeHierarchyDialog.pack();
-            openTypeHierarchyDialog.setLocationRelativeTo(mainFrame);
+            SwingUtil.applyMinimumSizeAfterPack(openTypeHierarchyDialog, mainFrame, UiTokens.DIALOG_MIN_WIDTH, UiTokens.DIALOG_MIN_HEIGHT);
         });
     }
 
-    public void show(Collection<Future<Indexes>> collectionOfFutureIndexes, Container.Entry entry, String typeName) {
-        this.collectionOfFutureIndexes = collectionOfFutureIndexes;
+    public void setReloadCallback(BiConsumer<Container.Entry, String> reloadCallback) {
+        this.reloadCallback = reloadCallback;
+    }
+
+    /**
+     * EDT 调用：先展示加载状态，避免层级计算期间对话框无响应。
+     */
+    public void showLoading(Container.Entry entry, String typeName) {
+        this.currentEntry = entry;
+        this.currentTypeName = typeName;
         SwingUtil.invokeLater(() -> {
-            updateTree(entry, typeName);
-            openTypeHierarchyDialog.setVisible(true);
+            DefaultTreeModel model = (DefaultTreeModel)openTypeHierarchyTree.getModel();
+            DefaultMutableTreeNode root = (DefaultMutableTreeNode)model.getRoot();
+            root.removeAllChildren();
+            root.add(new DefaultMutableTreeNode(new TreeNodeBean("Loading hierarchy...", null)));
+            model.reload();
+            openTypeHierarchyDialog.setCursor(Cursor.getPredefinedCursor(Cursor.WAIT_CURSOR));
+            if (!openTypeHierarchyDialog.isVisible()) {
+                openTypeHierarchyDialog.setVisible(true);
+            }
             openTypeHierarchyTree.requestFocus();
         });
     }
 
-    public boolean isVisible() { return openTypeHierarchyDialog.isVisible(); }
-
-    public void showWaitCursor() {
-        SwingUtil.invokeLater(() -> openTypeHierarchyDialog.setCursor(Cursor.getPredefinedCursor(Cursor.WAIT_CURSOR)));
-    }
-
-    public void hideWaitCursor() {
-        SwingUtil.invokeLater(() -> openTypeHierarchyDialog.setCursor(Cursor.getDefaultCursor()));
-    }
-
-    public void updateTree(Collection<Future<Indexes>> collectionOfFutureIndexes) {
-        this.collectionOfFutureIndexes = collectionOfFutureIndexes;
-        TreeNode selectedTreeNode = (TreeNode)openTypeHierarchyTree.getLastSelectedPathComponent();
-
-        if (selectedTreeNode != null) {
-            updateTree(selectedTreeNode.entry, selectedTreeNode.typeName);
-        }
-    }
-
-    protected void updateTree(Container.Entry entry, String typeName) {
+    /**
+     * EDT 调用：把后台构建好的 DTO 树一次性转换为 Swing 节点。
+     */
+    public void showModel(final HierarchyModel hierarchyModel) {
         SwingUtil.invokeLater(() -> {
-            // Clear tree
+            openTypeHierarchyDialog.setCursor(Cursor.getDefaultCursor());
+
             DefaultTreeModel model = (DefaultTreeModel)openTypeHierarchyTree.getModel();
             DefaultMutableTreeNode root = (DefaultMutableTreeNode)model.getRoot();
             root.removeAllChildren();
 
-            TreeNode selectedTreeNode = createTreeNode(entry, typeName);
-            TreeNode parentTreeNode = createParentTreeNode(selectedTreeNode);
+            if ((hierarchyModel == null) || (hierarchyModel.root == null)) {
+                root.add(new DefaultMutableTreeNode(new TreeNodeBean("No hierarchy information", null)));
+                model.reload();
+                return;
+            }
 
-            root.add(parentTreeNode);
+            IdentityHashMap<HierarchyNode, TreeNode> nodeMap = new IdentityHashMap<>();
+            TreeNode rootTreeNode = toTreeNode(hierarchyModel.root, nodeMap);
+            root.add(rootTreeNode);
             model.reload();
 
+            TreeNode selectedTreeNode = nodeMap.get(hierarchyModel.selectedNode);
             if (selectedTreeNode != null) {
                 TreePath path = new TreePath(selectedTreeNode.getPath());
-                // Expand
                 openTypeHierarchyTree.expandPath(path);
-                // Scroll to show tree node
                 openTypeHierarchyTree.makeVisible(path);
                 Rectangle bounds = openTypeHierarchyTree.getPathBounds(path);
 
-                if(bounds != null) {
+                if (bounds != null) {
                     bounds.x = 0;
-
                     Rectangle lastRowBounds = openTypeHierarchyTree.getRowBounds(openTypeHierarchyTree.getRowCount()-1);
 
                     if (lastRowBounds != null) {
@@ -206,147 +196,36 @@ public class OpenTypeHierarchyView {
                     openTypeHierarchyTree.scrollPathToVisible(path);
                     openTypeHierarchyTree.fireVisibleDataPropertyChange();
                 }
-                // Select tree node
                 openTypeHierarchyTree.setSelectionPath(path);
             }
         });
     }
 
-    protected TreeNode createTreeNode(Container.Entry entry, String typeName) {
-        Type type = api.getTypeFactory(entry).make(api, entry, typeName);
+    protected TreeNode toTreeNode(HierarchyNode node, Map<HierarchyNode, TreeNode> nodeMap) {
+        TreeNode treeNode = new TreeNode(node.entry, node.typeName, node.entries, new TreeNodeBean(node.label, node.icon));
+        nodeMap.put(node, treeNode);
 
-        typeName = type.getName();
-
-        List<Container.Entry> entries = getEntries(typeName);
-        TreeNode treeNode = new TreeNode(entry, typeName, entries, new TreeNodeBean(type));
-        List<String> childTypeNames = getSubTypeNames(typeName);
-
-        if (childTypeNames != null) {
-            // Add dummy node
-            treeNode.add(new DefaultMutableTreeNode());
+        if (node.children != null) {
+            for (HierarchyNode child : node.children) {
+                treeNode.add(toTreeNode(child, nodeMap));
+            }
         }
 
         return treeNode;
     }
 
-    /**
-     * Create parent and sibling tree nodes
-     */
-    protected TreeNode createParentTreeNode(TreeNode treeNode) {
-        Type type = api.getTypeFactory(treeNode.entry).make(api, treeNode.entry, treeNode.typeName);
-        String superTypeName = type.getSuperName();
+    public boolean isVisible() { return openTypeHierarchyDialog.isVisible(); }
 
-        if (superTypeName != null) {
-            List<Container.Entry> superEntries = getEntries(superTypeName);
+    public Container.Entry getCurrentEntry() { return currentEntry; }
 
-            // Search entry in the sane container of 'entry'
-            Container.Entry superEntry = null;
+    public String getCurrentTypeName() { return currentTypeName; }
 
-            if ((superEntries != null) && !superEntries.isEmpty()) {
-                for (Container.Entry se : superEntries) {
-                    if (se.getContainer() == treeNode.entry.getContainer()) {
-                        superEntry = se;
-                        break;
-                    }
-                }
-
-                if (superEntry == null) {
-                    // Not found -> Choose 1st one
-                    superEntry = superEntries.get(0);
-                }
-            } else {
-                superEntry = null;
-            }
-
-            if (superEntry != null) {
-                // Create parent tree node
-                TreeNode superTreeNode = createTreeNode(superEntry, superTypeName);
-                // Populate parent tree node
-                populateTreeNode(superTreeNode, treeNode);
-                // Recursive call
-                return createParentTreeNode(superTreeNode);
-            } else {
-                // Entry not found --> Most probable hypothesis : Java type entry
-                int lastPackageSeparatorIndex = superTypeName.lastIndexOf('/');
-                String package_ = superTypeName.substring(0, lastPackageSeparatorIndex).replace('/', '.');
-                String name = superTypeName.substring(lastPackageSeparatorIndex + 1).replace('$', '.');
-                String label = (package_ != null) ? name + " - " + package_ : name;
-                Icon icon = ((type.getFlags() & Type.FLAG_INTERFACE) == 0) ? ROOT_CLASS_ICON : ROOT_INTERFACE_ICON;
-                TreeNode rootTreeNode = new TreeNode(null, superTypeName, null, new TreeNodeBean(label, icon));
-
-                if (package_.startsWith("java.")) {
-                    // If root type is a JDK type, do not create a tree node for each child types
-                    rootTreeNode.add(treeNode);
-                } else {
-                    populateTreeNode(rootTreeNode, treeNode);
-                }
-
-                return rootTreeNode;
-            }
-        } else {
-            // super type undefined
-            return treeNode;
-        }
+    public void showWaitCursor() {
+        SwingUtil.invokeLater(() -> openTypeHierarchyDialog.setCursor(Cursor.getPredefinedCursor(Cursor.WAIT_CURSOR)));
     }
 
-    /**
-     * @param superTreeNode  node to populate
-     * @param activeTreeNode active child node
-     */
-    protected void populateTreeNode(TreeNode superTreeNode, TreeNode activeTreeNode) {
-        superTreeNode.removeAllChildren();
-
-        // Search preferred container: if 'superTreeNode' is a root with an unknown super entry, uses the container of active child node
-        Container.Entry notNullEntry = superTreeNode.entry;
-
-        if (notNullEntry == null) {
-            notNullEntry = activeTreeNode.entry;
-        }
-
-        Container preferredContainer = notNullEntry.getContainer();
-        String activeTypName = null;
-
-        if (activeTreeNode != null) {
-            activeTypName = activeTreeNode.typeName;
-        }
-
-        List<String> subTypeNames = getSubTypeNames(superTreeNode.typeName);
-        ArrayList<TreeNode> treeNodes = new ArrayList<>();
-
-        for (String subTypeName : subTypeNames) {
-            if (subTypeName.equals(activeTypName)) {
-                treeNodes.add(activeTreeNode);
-            } else {
-                // Search entry in the sane container of 'superTreeNode.entry'
-                List<Container.Entry> entries = getEntries(subTypeName);
-                Container.Entry entry = null;
-
-                for (Container.Entry e : entries) {
-                    if (e.getContainer() == preferredContainer) {
-                        entry = e;
-                    }
-                }
-
-                if (entry == null) {
-                    // Not found -> Choose 1st one
-                    entry = entries.get(0);
-                }
-                if (entry != null) {
-                    // Create type
-                    Type t = api.getTypeFactory(entry).make(api, entry, subTypeName);
-                    if (t != null) {
-                        // Create tree node
-                        treeNodes.add(createTreeNode(entry, t.getName()));
-                    }
-                }
-            }
-        }
-
-        treeNodes.sort(TREE_NODE_COMPARATOR);
-
-        for (TreeNode treeNode : treeNodes) {
-            superTreeNode.add(treeNode);
-        }
+    public void hideWaitCursor() {
+        SwingUtil.invokeLater(() -> openTypeHierarchyDialog.setCursor(Cursor.getDefaultCursor()));
     }
 
     public void focus() {
@@ -356,67 +235,341 @@ public class OpenTypeHierarchyView {
     protected void onTypeSelected() {
         TreeNode selectedTreeNode = (TreeNode)openTypeHierarchyTree.getLastSelectedPathComponent();
 
-        if (selectedTreeNode != null) {
+        if ((selectedTreeNode != null) && (selectedTreeNode.entries != null) && !selectedTreeNode.entries.isEmpty()) {
             TreePath path = new TreePath(selectedTreeNode.getPath());
             Rectangle bounds = openTypeHierarchyTree.getPathBounds(path);
+            if (bounds == null) {
+                return;
+            }
             Point listLocation = openTypeHierarchyTree.getLocationOnScreen();
             Point leftBottom = new Point(listLocation.x+bounds.x, listLocation.y+bounds.y+bounds.height);
             selectedTypeCallback.accept(leftBottom, selectedTreeNode.entries, selectedTreeNode.typeName);
         }
     }
 
-    @SuppressWarnings("unchecked")
-    protected List<String> getSubTypeNames(String typeName) {
-        ArrayList<String> result = new ArrayList<>();
+    // --- Immutable DTO model built on background thread --- //
 
-        try {
-            for (Future<Indexes> futureIndexes : collectionOfFutureIndexes) {
-                if (futureIndexes.isDone()) {
-                    Map<String, Collection> subTypeNames = futureIndexes.get().getIndex("subTypeNames");
-                    if (subTypeNames != null) {
-                        Collection<String> collection = subTypeNames.get(typeName);
-                        if (collection != null) {
-                            for (String tn : collection) {
-                                if (tn != null) {
-                                    result.add(tn);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (Exception e) {
-            assert ExceptionUtil.printStackTrace(e);
+    public static class HierarchyNode {
+        public final Container.Entry entry;
+        public final String typeName;
+        public final List<Container.Entry> entries;
+        public final String label;
+        public final Icon icon;
+        public final List<HierarchyNode> children = new ArrayList<>();
+
+        public HierarchyNode(Container.Entry entry, String typeName, List<Container.Entry> entries, String label, Icon icon) {
+            this.entry = entry;
+            this.typeName = typeName;
+            this.entries = entries;
+            this.label = label;
+            this.icon = icon;
         }
-
-        return result;
     }
 
-    @SuppressWarnings("unchecked")
-    protected List<Container.Entry> getEntries(String typeName) {
-        ArrayList<Container.Entry> result = new ArrayList<>();
+    public static class HierarchyModel {
+        public final HierarchyNode root;
+        public final List<HierarchyNode> selectedPath;
+        public final HierarchyNode selectedNode;
 
-        try {
-            for (Future<Indexes> futureIndexes : collectionOfFutureIndexes) {
-                if (futureIndexes.isDone()) {
-                    Map<String, Collection> typeDeclarations = futureIndexes.get().getIndex("typeDeclarations");
-                    if (typeDeclarations != null) {
-                        Collection<Container.Entry> collection = typeDeclarations.get(typeName);
-                        if (collection != null) {
-                            for (Container.Entry e : collection) {
-                                if (e != null) {
-                                    result.add(e);
+        public HierarchyModel(HierarchyNode root, List<HierarchyNode> selectedPath, HierarchyNode selectedNode) {
+            this.root = root;
+            this.selectedPath = selectedPath;
+            this.selectedNode = selectedNode;
+        }
+    }
+
+    /**
+     * 后台构建层级 DTO，带节点数/深度上限与取消检查。不访问任何 Swing 组件。
+     */
+    public static HierarchyModel buildHierarchy(API api, Collection<Future<Indexes>> collectionOfFutureIndexes,
+            Container.Entry entry, String typeName, BooleanSupplier cancelled) {
+        HierarchyBuilder builder = new HierarchyBuilder(api,
+                (collectionOfFutureIndexes == null) ? Collections.<Future<Indexes>>emptyList() : new ArrayList<>(collectionOfFutureIndexes),
+                cancelled);
+        return builder.build(entry, typeName);
+    }
+
+    protected static class HierarchyBuilder {
+        protected API api;
+        protected Collection<Future<Indexes>> futures;
+        protected BooleanSupplier cancelled;
+        protected int nodeCount = 0;
+        protected boolean truncated = false;
+
+        HierarchyBuilder(API api, Collection<Future<Indexes>> futures, BooleanSupplier cancelled) {
+            this.api = api;
+            this.futures = futures;
+            this.cancelled = cancelled;
+        }
+
+        HierarchyModel build(Container.Entry entry, String typeName) {
+            if (isCancelled() || (entry == null) || (typeName == null)) {
+                return null;
+            }
+
+            HierarchyNode selectedNode = createNode(entry, typeName, 0, new HashSet<String>());
+            if (selectedNode == null || isCancelled()) {
+                return null;
+            }
+
+            HierarchyNode root = createParentNode(selectedNode, 0, new HashSet<String>());
+            List<HierarchyNode> path = new ArrayList<>();
+            findPath(root, selectedNode, path);
+            return new HierarchyModel(root, path, selectedNode);
+        }
+
+        protected boolean isCancelled() {
+            return cancelled.getAsBoolean() || Thread.currentThread().isInterrupted();
+        }
+
+        protected boolean reserveNode() {
+            if (nodeCount >= MAX_HIERARCHY_NODES) {
+                truncated = true;
+                return false;
+            }
+            nodeCount++;
+            return true;
+        }
+
+        protected Type resolveType(Container.Entry entry, String typeName) {
+            try {
+                TypeFactory factory = api.getTypeFactory(entry);
+                return (factory == null) ? null : factory.make(api, entry, typeName);
+            } catch (Exception e) {
+                assert ExceptionUtil.printStackTrace(e);
+                return null;
+            }
+        }
+
+        protected HierarchyNode createBaseNode(Container.Entry entry, String typeName) {
+            if (entry == null || isCancelled()) {
+                return null;
+            }
+            Type type = resolveType(entry, typeName);
+            if (type == null) {
+                return null;
+            }
+            String realName = type.getName();
+            List<Container.Entry> entries = getEntries(realName);
+            String label = (type.getDisplayPackageName() != null)
+                    ? type.getDisplayTypeName() + " - " + type.getDisplayPackageName()
+                    : type.getDisplayTypeName();
+            return new HierarchyNode(entry, realName, entries, label, type.getIcon());
+        }
+
+        protected HierarchyNode createNode(Container.Entry entry, String typeName, int depth, Set<String> pathTypes) {
+            if (isCancelled() || (entry == null) || (typeName == null) || (depth > MAX_HIERARCHY_DEPTH) || !pathTypes.add(typeName)) {
+                return null;
+            }
+            try {
+                if (!reserveNode()) {
+                    return null;
+                }
+                HierarchyNode node = createBaseNode(entry, typeName);
+                if (node == null) {
+                    return null;
+                }
+                populateChildren(node, null, depth, pathTypes);
+                return node;
+            } finally {
+                pathTypes.remove(typeName);
+            }
+        }
+
+        protected Container.Entry pickEntry(List<Container.Entry> entries, Container.Entry reference) {
+            if ((entries == null) || entries.isEmpty()) {
+                return null;
+            }
+            if (reference != null) {
+                Container preferredContainer = reference.getContainer();
+                for (Container.Entry candidate : entries) {
+                    if (candidate.getContainer() == preferredContainer) {
+                        return candidate;
+                    }
+                }
+            }
+            return entries.get(0);
+        }
+
+        /**
+         * 为祖先节点填充 subtype 兄弟节点；activeChild 为当前选中链路中的子节点。
+         */
+        protected void populateChildren(HierarchyNode parent, HierarchyNode activeChild, int depth, Set<String> pathTypes) {
+            if (isCancelled() || (depth >= MAX_HIERARCHY_DEPTH)) {
+                return;
+            }
+
+            List<String> subTypeNames = getSubTypeNames(parent.typeName);
+            if (subTypeNames.isEmpty()) {
+                return;
+            }
+
+            Container.Entry reference = parent.entry;
+            if (reference == null && activeChild != null) {
+                reference = activeChild.entry;
+            }
+
+            ArrayList<HierarchyNode> children = new ArrayList<>();
+
+            for (String subTypeName : subTypeNames) {
+                if (isCancelled()) {
+                    return;
+                }
+                if ((activeChild != null) && subTypeName.equals(activeChild.typeName)) {
+                    children.add(activeChild);
+                    continue;
+                }
+                List<Container.Entry> entries = getEntries(subTypeName);
+                Container.Entry childEntry = pickEntry(entries, reference);
+                if (childEntry != null) {
+                    if (nodeCount >= MAX_HIERARCHY_NODES) {
+                        truncated = true;
+                        break;
+                    }
+                    HierarchyNode childNode = createNode(childEntry, subTypeName, depth + 1, pathTypes);
+                    if (childNode != null) {
+                        children.add(childNode);
+                    }
+                }
+            }
+
+            children.sort(new Comparator<HierarchyNode>() {
+                @Override public int compare(HierarchyNode n1, HierarchyNode n2) {
+                    String l1 = (n1.label == null) ? "" : n1.label;
+                    String l2 = (n2.label == null) ? "" : n2.label;
+                    return l1.compareTo(l2);
+                }
+            });
+
+            parent.children.clear();
+            parent.children.addAll(children);
+
+            if (truncated && (parent.children.size() > 0)) {
+                parent.children.add(new HierarchyNode(null, null, null, "... (results truncated, narrow the search)", null));
+            }
+        }
+
+        protected HierarchyNode createParentNode(HierarchyNode child, int depth, Set<String> visitedSuperTypes) {
+            if (isCancelled() || (depth > MAX_HIERARCHY_DEPTH) || (child.entry == null)) {
+                return child;
+            }
+
+            Type type = resolveType(child.entry, child.typeName);
+            if (type == null) {
+                return child;
+            }
+            String superTypeName = type.getSuperName();
+            if ((superTypeName == null) || superTypeName.isEmpty() || !visitedSuperTypes.add(superTypeName)) {
+                return child;
+            }
+
+            List<Container.Entry> superEntries = getEntries(superTypeName);
+            Container.Entry superEntry = pickEntry(superEntries, child.entry);
+
+            if (superEntry != null) {
+                if (nodeCount >= MAX_HIERARCHY_NODES) {
+                    truncated = true;
+                    return child;
+                }
+                HierarchyNode superNode = createBaseNode(superEntry, superTypeName);
+                if (superNode == null) {
+                    return child;
+                }
+                nodeCount++;
+                populateChildren(superNode, child, depth, new HashSet<String>());
+                return createParentNode(superNode, depth + 1, visitedSuperTypes);
+            }
+
+            // Entry not found --> Most probable hypothesis : Java type entry
+            int lastPackageSeparatorIndex = superTypeName.lastIndexOf('/');
+            String package_ = (lastPackageSeparatorIndex == -1)
+                    ? ""
+                    : superTypeName.substring(0, lastPackageSeparatorIndex).replace('/', '.');
+            String name = superTypeName.substring(lastPackageSeparatorIndex + 1).replace('$', '.');
+            String label = (lastPackageSeparatorIndex != -1) ? name + " - " + package_ : name;
+            Icon icon = ((type.getFlags() & Type.FLAG_INTERFACE) == 0) ? ROOT_CLASS_ICON : ROOT_INTERFACE_ICON;
+            HierarchyNode rootNode = new HierarchyNode(null, superTypeName, null, label, icon);
+            nodeCount++;
+
+            if (package_.startsWith("java.")) {
+                rootNode.children.add(child);
+            } else {
+                populateChildren(rootNode, child, depth, new HashSet<String>());
+            }
+
+            return rootNode;
+        }
+
+        protected boolean findPath(HierarchyNode node, HierarchyNode target, List<HierarchyNode> path) {
+            if (node == null) {
+                return false;
+            }
+            path.add(node);
+            if (node == target) {
+                return true;
+            }
+            for (HierarchyNode child : node.children) {
+                if (findPath(child, target, path)) {
+                    return true;
+                }
+            }
+            path.remove(path.size() - 1);
+            return false;
+        }
+
+        @SuppressWarnings("unchecked")
+        protected List<String> getSubTypeNames(String typeName) {
+            ArrayList<String> result = new ArrayList<>();
+
+            try {
+                for (Future<Indexes> futureIndexes : futures) {
+                    if (futureIndexes.isDone() && !futureIndexes.isCancelled()) {
+                        Map<String, Collection> subTypeNames = futureIndexes.get().getIndex("subTypeNames");
+                        if (subTypeNames != null) {
+                            Collection<String> collection = subTypeNames.get(typeName);
+                            if (collection != null) {
+                                for (String tn : collection) {
+                                    if (tn != null) {
+                                        result.add(tn);
+                                    }
                                 }
                             }
                         }
                     }
                 }
+            } catch (Exception e) {
+                assert ExceptionUtil.printStackTrace(e);
             }
-        } catch (Exception e) {
-            assert ExceptionUtil.printStackTrace(e);
+
+            return result;
         }
 
-        return result;
+        @SuppressWarnings("unchecked")
+        protected List<Container.Entry> getEntries(String typeName) {
+            ArrayList<Container.Entry> result = new ArrayList<>();
+
+            try {
+                for (Future<Indexes> futureIndexes : futures) {
+                    if (futureIndexes.isDone() && !futureIndexes.isCancelled()) {
+                        Map<String, Collection> typeDeclarations = futureIndexes.get().getIndex("typeDeclarations");
+                        if (typeDeclarations != null) {
+                            Collection<Container.Entry> collection = typeDeclarations.get(typeName);
+                            if (collection != null) {
+                                for (Container.Entry e : collection) {
+                                    if (e != null) {
+                                        result.add(e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                assert ExceptionUtil.printStackTrace(e);
+            }
+
+            return result;
+        }
     }
 
     protected static class TreeNode extends DefaultMutableTreeNode {
@@ -438,11 +591,6 @@ public class OpenTypeHierarchyView {
         String tip;
         Icon icon;
         Icon openIcon;
-
-        TreeNodeBean(Type type) {
-            this.label = (type.getDisplayPackageName() != null) ? type.getDisplayTypeName() + " - " + type.getDisplayPackageName() : type.getDisplayTypeName();
-            this.icon = type.getIcon();
-        }
 
         TreeNodeBean(String label, Icon icon) {
             this.label = label;

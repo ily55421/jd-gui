@@ -9,10 +9,9 @@ package org.jd.gui.view;
 
 import org.jd.gui.api.API;
 import org.jd.gui.api.model.Container;
-import org.jd.gui.api.model.Type;
-import org.jd.gui.util.exception.ExceptionUtil;
 import org.jd.gui.util.function.TriConsumer;
 import org.jd.gui.util.swing.SwingUtil;
+import org.jd.gui.util.swing.UiTokens;
 import org.jd.gui.view.bean.OpenTypeListCellBean;
 import org.jd.gui.view.renderer.OpenTypeListCellRenderer;
 
@@ -22,15 +21,16 @@ import javax.swing.event.DocumentListener;
 import javax.swing.text.BadLocationException;
 import java.awt.*;
 import java.awt.event.*;
-import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
-import java.util.Map;
+import java.util.List;
 import java.util.function.Consumer;
 
 public class OpenTypeView {
-    protected static final int MAX_LINE_COUNT = 80;
+    public static final int MAX_LINE_COUNT = 80;
     protected static final TypeNameComparator TYPE_NAME_COMPARATOR = new TypeNameComparator();
+    public static final Comparator<String> TYPE_COMPARATOR = TYPE_NAME_COMPARATOR;
 
     protected API api;
 
@@ -38,6 +38,7 @@ public class OpenTypeView {
     protected JTextField openTypeEnterTextField;
     protected JLabel openTypeMatchLabel;
     protected JList openTypeList;
+    protected Runnable hiddenCallback;
 
     @SuppressWarnings("unchecked")
     public OpenTypeView(API api, JFrame mainFrame, Consumer<String> changedPatternCallback, TriConsumer<Point, Collection<Container.Entry>, String> selectedTypeCallback) {
@@ -45,9 +46,10 @@ public class OpenTypeView {
         // Build GUI
         SwingUtil.invokeLater(() -> {
             openTypeDialog = new JDialog(mainFrame, "Open Type", false);
+            openTypeDialog.setResizable(true);
 
             JPanel panel = new JPanel();
-            panel.setBorder(BorderFactory.createEmptyBorder(15, 15, 15, 15));
+            panel.setBorder(UiTokens.dialogBorder());
             panel.setLayout(new BorderLayout());
             openTypeDialog.add(panel);
 
@@ -60,7 +62,7 @@ public class OpenTypeView {
             hbox.add(Box.createHorizontalGlue());
             vbox.add(hbox);
 
-            vbox.add(Box.createVerticalStrut(10));
+            vbox.add(Box.createVerticalStrut(UiTokens.SPACE_SM));
 
             // Text field
             vbox.add(openTypeEnterTextField = new JTextField(30));
@@ -98,25 +100,25 @@ public class OpenTypeView {
                     try {
                         changedPatternCallback.accept(e.getDocument().getText(0, e.getDocument().getLength()));
                     } catch (BadLocationException ex) {
-                        assert ExceptionUtil.printStackTrace(ex);
+                        assert org.jd.gui.util.exception.ExceptionUtil.printStackTrace(ex);
                     }
                 }
             });
 
-            vbox.add(Box.createVerticalStrut(10));
+            vbox.add(Box.createVerticalStrut(UiTokens.SPACE_SM));
 
             hbox = Box.createHorizontalBox();
             hbox.add(openTypeMatchLabel = new JLabel("Matching types:"));
             hbox.add(Box.createHorizontalGlue());
             vbox.add(hbox);
 
-            vbox.add(Box.createVerticalStrut(10));
+            vbox.add(Box.createVerticalStrut(UiTokens.SPACE_SM));
 
             // List of types
             JScrollPane scrollPane = new JScrollPane(openTypeList = new JList());
             openTypeList.addKeyListener(new KeyAdapter() {
                 @Override public void keyPressed(KeyEvent e) {
-                    if ((e.getKeyCode() == KeyEvent.VK_UP) && (openTypeList.getSelectedIndex()  == 0)) {
+                    if ((e.getKeyCode() == KeyEvent.VK_UP) && (openTypeList.getSelectedIndex() == 0)) {
                         openTypeEnterTextField.requestFocus();
                         e.consume();
                     }
@@ -131,21 +133,22 @@ public class OpenTypeView {
                     }
                 }
             });
-            scrollPane.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
-            scrollPane.setPreferredSize(new Dimension(400, 150));
+            // 长类型名可横向滚动查看，不再一律禁止水平滚动
+            scrollPane.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED);
+            scrollPane.setPreferredSize(new Dimension(600, 280));
             panel.add(scrollPane, BorderLayout.CENTER);
 
             // Buttons "Open" and "Cancel"
             vbox = Box.createVerticalBox();
             panel.add(vbox, BorderLayout.SOUTH);
-            vbox.add(Box.createVerticalStrut(25));
+            vbox.add(Box.createVerticalStrut(UiTokens.SPACE_MD));
             vbox.add(hbox = Box.createHorizontalBox());
             hbox.add(Box.createHorizontalGlue());
             JButton openTypeOpenButton = new JButton("Open");
             hbox.add(openTypeOpenButton);
             openTypeOpenButton.setEnabled(false);
             openTypeOpenButton.addActionListener(e -> onTypeSelected(selectedTypeCallback));
-            hbox.add(Box.createHorizontalStrut(5));
+            hbox.add(Box.createHorizontalStrut(UiTokens.SPACE_XS));
             JButton openTypeCancelButton = new JButton("Cancel");
             hbox.add(openTypeCancelButton);
             Action openTypeCancelActionListener = new AbstractAction() {
@@ -161,12 +164,23 @@ public class OpenTypeView {
 
             openTypeList.addListSelectionListener(e -> openTypeOpenButton.setEnabled(openTypeList.getSelectedValue() != null));
 
-            openTypeDialog.setMinimumSize(openTypeDialog.getSize());
+            // 对话框关闭时通知控制器取消后台搜索
+            openTypeDialog.addComponentListener(new ComponentAdapter() {
+                @Override public void componentHidden(ComponentEvent e) {
+                    if (hiddenCallback != null) {
+                        hiddenCallback.run();
+                    }
+                }
+            });
 
-            // Prepare to display
+            // Prepare to display：先 pack() 再设置最小尺寸
             openTypeDialog.pack();
-            openTypeDialog.setLocationRelativeTo(mainFrame);
+            SwingUtil.applyMinimumSizeAfterPack(openTypeDialog, mainFrame, UiTokens.DIALOG_MIN_WIDTH, UiTokens.DIALOG_MIN_HEIGHT);
         });
+    }
+
+    public void setHiddenCallback(Runnable hiddenCallback) {
+        this.hiddenCallback = hiddenCallback;
     }
 
     public void show() {
@@ -184,43 +198,37 @@ public class OpenTypeView {
     public String getPattern() { return openTypeEnterTextField.getText(); }
 
     public void showWaitCursor() {
-        SwingUtil.invokeLater(() -> openTypeDialog.setCursor(Cursor.getPredefinedCursor(Cursor.WAIT_CURSOR)));
+        SwingUtil.invokeLater(() -> {
+            openTypeDialog.setCursor(Cursor.getPredefinedCursor(Cursor.WAIT_CURSOR));
+            if (openTypeList.getModel().getSize() == 0) {
+                openTypeMatchLabel.setText("Searching types...");
+            }
+        });
     }
 
     public void hideWaitCursor() {
         SwingUtil.invokeLater(() -> openTypeDialog.setCursor(Cursor.getDefaultCursor()));
     }
 
+    /**
+     * 在 EDT 上仅做列表模型替换；条目元数据已由后台线程构建完成。
+     */
     @SuppressWarnings("unchecked")
-    public void updateList(Map<String, Collection<Container.Entry>> map) {
+    public void updateList(List<OpenTypeListCellBean> cells, int totalCount, boolean hasMore) {
         SwingUtil.invokeLater(() -> {
-            DefaultListModel model = (DefaultListModel)openTypeList.getModel();
-            ArrayList<String> typeNames = new ArrayList<>(map.keySet());
-            int index = 0;
-
-            typeNames.sort(TYPE_NAME_COMPARATOR);
-
+            DefaultListModel<OpenTypeListCellBean> model = (DefaultListModel<OpenTypeListCellBean>)openTypeList.getModel();
             model.removeAllElements();
 
-            for (String typeName : typeNames) {
-                if (index < MAX_LINE_COUNT) {
-                    Collection<Container.Entry> entries = map.get(typeName);
-                    Container.Entry firstEntry = entries.iterator().next();
-                    Type type = api.getTypeFactory(firstEntry).make(api, firstEntry, typeName);
-
-                    if (type != null) {
-                        model.addElement(new OpenTypeListCellBean(type.getDisplayTypeName(), type.getDisplayPackageName(), type.getIcon(), entries, typeName));
-                    } else {
-                        model.addElement(new OpenTypeListCellBean(typeName, entries, typeName));
-                    }
-                } else if (index == MAX_LINE_COUNT) {
-                    model.addElement(null);
+            if (cells != null) {
+                for (OpenTypeListCellBean cell : cells) {
+                    model.addElement(cell);
                 }
             }
+            if (hasMore) {
+                model.addElement(null);
+            }
 
-            int count = typeNames.size();
-
-            switch (count) {
+            switch (totalCount) {
                 case 0:
                     openTypeMatchLabel.setText("Matching types:");
                     break;
@@ -228,15 +236,24 @@ public class OpenTypeView {
                     openTypeMatchLabel.setText("1 matching type:");
                     break;
                 default:
-                    openTypeMatchLabel.setText(count + " matching types:");
+                    if (hasMore) {
+                        openTypeMatchLabel.setText(totalCount + " matching types (first " + MAX_LINE_COUNT + " shown):");
+                    } else {
+                        openTypeMatchLabel.setText(totalCount + " matching types:");
+                    }
             }
         });
     }
 
+    public void updateList(MapPlaceholder ignored) {
+        // 保留签名占位，避免旧调用方编译失败；新代码使用 updateList(List, int, boolean)
+    }
+
+    public static final class MapPlaceholder {
+    }
+
     public void focus() {
-        SwingUtil.invokeLater(() -> {
-            openTypeList.requestFocus();
-        });
+        SwingUtil.invokeLater(() -> openTypeList.requestFocus());
     }
 
     protected void onTypeSelected(TriConsumer<Point, Collection<Container.Entry>, String> selectedTypeCallback) {
@@ -245,6 +262,9 @@ public class OpenTypeView {
 
             if (index != -1) {
                 OpenTypeListCellBean selectedCellBean = (OpenTypeListCellBean)openTypeList.getModel().getElementAt(index);
+                if (selectedCellBean == null) {
+                    return;
+                }
                 Point listLocation = openTypeList.getLocationOnScreen();
                 Rectangle cellBound = openTypeList.getCellBounds(index, index);
                 Point leftBottom = new Point(listLocation.x + cellBound.x, listLocation.y + cellBound.y + cellBound.height);
@@ -256,11 +276,11 @@ public class OpenTypeView {
     protected static class TypeNameComparator implements Comparator<String> {
         @Override
         public int compare(String tn1, String tn2) {
-            int lasPackageSeparatorIndex = tn1.lastIndexOf('/');
-            String shortName1 = tn1.substring(lasPackageSeparatorIndex+1);
+            int lastPackageSeparatorIndex = tn1.lastIndexOf('/');
+            String shortName1 = tn1.substring(lastPackageSeparatorIndex+1);
 
-            lasPackageSeparatorIndex = tn2.lastIndexOf('/');
-            String shortName2 = tn2.substring(lasPackageSeparatorIndex+1);
+            lastPackageSeparatorIndex = tn2.lastIndexOf('/');
+            String shortName2 = tn2.substring(lastPackageSeparatorIndex+1);
 
             return shortName1.compareTo(shortName2);
         }

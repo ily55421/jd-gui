@@ -53,6 +53,7 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
     protected JCheckBox findCaseSensitive;
     protected Color findBackgroundColor;
     protected Color findErrorBackgroundColor;
+    protected JLabel statusLabel;
 
     public MainView(
             Configuration configuration, API api, History history,
@@ -82,7 +83,8 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
             ActionListener aboutActionListener,
             Runnable panelClosedCallback,
             Consumer<T> currentPageChangedCallback,
-            Consumer<File> openFilesCallback) {
+            Consumer<File> openFilesCallback,
+            ActionListener resetWindowLayoutActionListener) {
         this.history = history;
         this.openFilesCallback = openFilesCallback;
         // Build GUI
@@ -90,7 +92,12 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
             mainFrame = new JFrame("Java Decompiler");
             mainFrame.setIconImages(Arrays.asList(getImage("/org/jd/gui/images/jd_icon_32.png"), getImage("/org/jd/gui/images/jd_icon_64.png"), getImage("/org/jd/gui/images/jd_icon_128.png")));
             mainFrame.setMinimumSize(new Dimension(Constants.MINIMAL_WIDTH, Constants.MINIMAL_HEIGHT));
-            mainFrame.setDefaultCloseOperation(WindowConstants.EXIT_ON_CLOSE);
+            mainFrame.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
+            mainFrame.addWindowListener(new java.awt.event.WindowAdapter() {
+                @Override public void windowClosing(java.awt.event.WindowEvent e) {
+                    exitActionListener.actionPerformed(new java.awt.event.ActionEvent(mainFrame, java.awt.event.ActionEvent.ACTION_PERFORMED, "exit"));
+                }
+            });
 
             // Find panel //
             Action findNextAction = newAction("Next", newImageIcon("/org/jd/gui/images/next_nav.png"), true, findNextActionListener);
@@ -100,6 +107,8 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
             findComboBox = new JComboBox();
             findComboBox.setEditable(true);
             JComponent editorComponent = (JComponent)findComboBox.getEditor().getEditorComponent();
+            final javax.swing.Timer findTimer = new javax.swing.Timer(200, e -> findCriteriaChangedCallback.run());
+            findTimer.setRepeats(false);
             editorComponent.addKeyListener(new KeyAdapter() {
                 protected String lastStr = "";
 
@@ -107,9 +116,15 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
                 public void keyReleased(KeyEvent e) {
                     switch (e.getKeyCode()) {
                         case KeyEvent.VK_ESCAPE:
+                            if (findTimer.isRunning()) {
+                                findTimer.stop();
+                            }
                             findPanel.setVisible(false);
                             break;
                         case KeyEvent.VK_ENTER:
+                            if (findTimer.isRunning()) {
+                                findTimer.stop();
+                            }
                             String str = getFindText();
                             if (str.length() > 1) {
                                 int index = ((DefaultComboBoxModel)findComboBox.getModel()).getIndexOf(str);
@@ -124,8 +139,12 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
                         default:
                             str = getFindText();
                             if (! lastStr.equals(str)) {
-                                findCriteriaChangedCallback.run();
                                 lastStr = str;
+                                if (findTimer.isRunning()) {
+                                    findTimer.stop();
+                                }
+                                // 200ms 防抖，避免逐字符全量查找/高亮大文档
+                                findTimer.restart();
                             }
                     }
                 }
@@ -192,6 +211,7 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
             Action jdCoreIssuesActionAction = newAction("JD-Core issues", browser, "Open JD-Core issues page", jdCoreIssuesActionListener);
             Action preferencesAction = newAction("Preferences...", newImageIcon("/org/jd/gui/images/preferences.png"), true, "Open the preferences panel", preferencesActionListener);
             Action aboutAction = newAction("About...", true, "About JD-GUI", aboutActionListener);
+            Action resetWindowLayoutAction = newAction("Reset Window Layout", true, "Reset window size and tree divider", resetWindowLayoutActionListener);
 
             // Menu //
             int menuShortcutKeyMask = Toolkit.getDefaultToolkit().getMenuShortcutKeyMask();
@@ -243,6 +263,9 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
                 menu.addSeparator();
                 menu.add(aboutAction).setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_F1, 0));
             }
+            menu = new JMenu("Window");
+            menuBar.add(menu);
+            menu.add(resetWindowLayoutAction);
             mainFrame.setJMenuBar(menuBar);
 
             // Icon bar //
@@ -332,7 +355,12 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
             panel.add(mainTabbedPanel, BorderLayout.CENTER);
 
             panel.add(findPanel, BorderLayout.PAGE_END);
-            mainFrame.add(panel);
+            mainFrame.add(panel, BorderLayout.CENTER);
+            statusLabel = new JLabel(" ");
+            statusLabel.setBorder(org.jd.gui.util.swing.UiTokens.statusBarBorder());
+            statusLabel.setForeground(org.jd.gui.util.swing.UiTokens.mutedForeground());
+            statusLabel.setOpaque(true);
+            mainFrame.add(statusLabel, BorderLayout.SOUTH);
         });
     }
 
@@ -348,6 +376,22 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
 
     public JFrame getMainFrame() {
         return mainFrame;
+    }
+
+    public void dispose() {
+        if (mainTabbedPanel != null) {
+            java.util.List<?> pages = new java.util.ArrayList<>(mainTabbedPanel.getPages());
+            for (Object page : pages) {
+                if (page instanceof Disposable) {
+                    try {
+                        ((Disposable) page).dispose();
+                    } catch (Exception e) {
+                        assert ExceptionUtil.printStackTrace(e);
+                    }
+                }
+            }
+            mainTabbedPanel.getTabbedPane().removeAll();
+        }
     }
 
     public void showFindPanel() {
@@ -454,5 +498,35 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
     @Override
     public void preferencesChanged(Map<String, String> preferences) {
         mainTabbedPanel.preferencesChanged(preferences);
+    }
+
+    public void setStatus(final String message, final boolean error) {
+        invokeLater(() -> {
+            if (statusLabel != null) {
+                statusLabel.setText(((message == null) || message.isEmpty()) ? " " : message);
+                statusLabel.setForeground(error
+                        ? org.jd.gui.util.swing.UiTokens.errorForeground()
+                        : org.jd.gui.util.swing.UiTokens.mutedForeground());
+            }
+        });
+    }
+
+    public void resetWindowLayout() {
+        invokeLater(() -> {
+            if (mainTabbedPanel != null) {
+                for (Object page : mainTabbedPanel.getPages()) {
+                    if (page instanceof org.jd.gui.view.component.panel.TreeTabbedPanel) {
+                        ((org.jd.gui.view.component.panel.TreeTabbedPanel<?>)page).resetDividerLocation();
+                    }
+                }
+            }
+            if (findPanel != null) {
+                findPanel.setVisible(false);
+            }
+            if (mainFrame != null) {
+                mainFrame.validate();
+                mainFrame.repaint();
+            }
+        });
     }
 }

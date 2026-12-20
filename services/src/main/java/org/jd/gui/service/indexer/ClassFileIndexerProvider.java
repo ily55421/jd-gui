@@ -24,23 +24,9 @@ import java.util.regex.Pattern;
 import static org.objectweb.asm.ClassReader.*;
 
 /**
- * Unsafe thread implementation of class file indexer.
+ * 线程安全的 class 文件索引器：所有中间状态都保存在单次 index() 调用的局部上下文中。
  */
 public class ClassFileIndexerProvider extends AbstractIndexerProvider {
-    protected HashSet<String> typeDeclarationSet = new HashSet<>();
-    protected HashSet<String> constructorDeclarationSet = new HashSet<>();
-    protected HashSet<String> methodDeclarationSet = new HashSet<>();
-    protected HashSet<String> fieldDeclarationSet = new HashSet<>();
-    protected HashSet<String> typeReferenceSet = new HashSet<>();
-    protected HashSet<String> constructorReferenceSet = new HashSet<>();
-    protected HashSet<String> methodReferenceSet = new HashSet<>();
-    protected HashSet<String> fieldReferenceSet = new HashSet<>();
-    protected HashSet<String> stringSet = new HashSet<>();
-    protected HashSet<String> superTypeNameSet = new HashSet<>();
-    protected HashSet<String> descriptorSet = new HashSet<>();
-
-    protected ClassIndexer classIndexer = new ClassIndexer();
-    protected SignatureIndexer signatureIndexer = new SignatureIndexer();
 
     @Override public String[] getSelectors() { return appendSelectors("*:file:*.class"); }
 
@@ -56,27 +42,18 @@ public class ClassFileIndexerProvider extends AbstractIndexerProvider {
     @Override
     @SuppressWarnings("unchecked")
     public void index(API api, Container.Entry entry, Indexes indexes) {
-        // Cleaning sets...
-        typeDeclarationSet.clear();
-        constructorDeclarationSet.clear();
-        methodDeclarationSet.clear();
-        fieldDeclarationSet.clear();
-        typeReferenceSet.clear();
-        constructorReferenceSet.clear();
-        methodReferenceSet.clear();
-        fieldReferenceSet.clear();
-        stringSet.clear();
-        superTypeNameSet.clear();
-        descriptorSet.clear();
-
+        if (Thread.currentThread().isInterrupted()) {
+            return;
+        }
+        IndexContext context = new IndexContext();
         try (InputStream inputStream = entry.getInputStream()) {
             // Index field, method, interfaces & super type
             ClassReader classReader = new ClassReader(inputStream);
-            classReader.accept(classIndexer, SKIP_CODE|SKIP_DEBUG|SKIP_FRAMES);
+            classReader.accept(context.classIndexer, SKIP_CODE|SKIP_DEBUG|SKIP_FRAMES);
 
             // Index descriptors
-            for (String descriptor : descriptorSet) {
-                new SignatureReader(descriptor).accept(signatureIndexer);
+            for (String descriptor : context.descriptorSet) {
+                new SignatureReader(descriptor).accept(context.signatureIndexer);
             }
 
             // Index references
@@ -92,14 +69,14 @@ public class ClassFileIndexerProvider extends AbstractIndexerProvider {
                         case 7: // CONSTANT_Class
                             String className = classReader.readUTF8(startIndex, buffer);
                             if (className.startsWith("[")) {
-                                new SignatureReader(className).acceptType(signatureIndexer);
+                                new SignatureReader(className).acceptType(context.signatureIndexer);
                             } else {
-                                typeReferenceSet.add(className);
+                                context.typeReferenceSet.add(className);
                             }
                             break;
                         case 8: // CONSTANT_String
                             String str = classReader.readUTF8(startIndex, buffer);
-                            stringSet.add(str);
+                            context.stringSet.add(str);
                             break;
                         case 9: // CONSTANT_Fieldref
                             int nameAndTypeItem = classReader.readUnsignedShort(startIndex+2);
@@ -107,7 +84,7 @@ public class ClassFileIndexerProvider extends AbstractIndexerProvider {
                             tag = classReader.readByte(nameAndTypeIndex-1);
                             if (tag == 12) { // CONSTANT_NameAndType
                                 String fieldName = classReader.readUTF8(nameAndTypeIndex, buffer);
-                                fieldReferenceSet.add(fieldName);
+                                context.fieldReferenceSet.add(fieldName);
                             }
                             break;
                         case 10: // CONSTANT_Methodref:
@@ -121,9 +98,9 @@ public class ClassFileIndexerProvider extends AbstractIndexerProvider {
                                     int classItem = classReader.readUnsignedShort(startIndex);
                                     int classIndex = classReader.getItem(classItem);
                                     className = classReader.readUTF8(classIndex, buffer);
-                                    constructorReferenceSet.add(className);
+                                    context.constructorReferenceSet.add(className);
                                 } else {
-                                    methodReferenceSet.add(methodName);
+                                    context.methodReferenceSet.add(methodName);
                                 }
                             }
                             break;
@@ -131,24 +108,24 @@ public class ClassFileIndexerProvider extends AbstractIndexerProvider {
                 }
             }
 
-            String typeName = classIndexer.name;
+            String typeName = context.classIndexer.name;
 
             // Append sets to indexes
-            addToIndexes(indexes, "typeDeclarations", typeDeclarationSet, entry);
-            addToIndexes(indexes, "constructorDeclarations", constructorDeclarationSet, entry);
-            addToIndexes(indexes, "methodDeclarations", methodDeclarationSet, entry);
-            addToIndexes(indexes, "fieldDeclarations", fieldDeclarationSet, entry);
-            addToIndexes(indexes, "typeReferences", typeReferenceSet, entry);
-            addToIndexes(indexes, "constructorReferences", constructorReferenceSet, entry);
-            addToIndexes(indexes, "methodReferences", methodReferenceSet, entry);
-            addToIndexes(indexes, "fieldReferences", fieldReferenceSet, entry);
-            addToIndexes(indexes, "strings", stringSet, entry);
+            addToIndexes(indexes, "typeDeclarations", context.typeDeclarationSet, entry);
+            addToIndexes(indexes, "constructorDeclarations", context.constructorDeclarationSet, entry);
+            addToIndexes(indexes, "methodDeclarations", context.methodDeclarationSet, entry);
+            addToIndexes(indexes, "fieldDeclarations", context.fieldDeclarationSet, entry);
+            addToIndexes(indexes, "typeReferences", context.typeReferenceSet, entry);
+            addToIndexes(indexes, "constructorReferences", context.constructorReferenceSet, entry);
+            addToIndexes(indexes, "methodReferences", context.methodReferenceSet, entry);
+            addToIndexes(indexes, "fieldReferences", context.fieldReferenceSet, entry);
+            addToIndexes(indexes, "strings", context.stringSet, entry);
 
             // Populate map [super type name : [sub type name]]
-            if (superTypeNameSet.size() > 0) {
+            if (context.superTypeNameSet.size() > 0) {
                 Map<String, Collection> index = indexes.getIndex("subTypeNames");
 
-                for (String superTypeName : superTypeNameSet) {
+                for (String superTypeName : context.superTypeNameSet) {
                     index.get(superTypeName).add(typeName);
                 }
             }
@@ -157,131 +134,171 @@ public class ClassFileIndexerProvider extends AbstractIndexerProvider {
         }
     }
 
-    protected class ClassIndexer extends ClassVisitor {
-        protected AnnotationIndexer annotationIndexer = new AnnotationIndexer();
-        protected FieldIndexer fieldIndexer = new FieldIndexer(annotationIndexer);
-        protected MethodIndexer methodIndexer = new MethodIndexer(annotationIndexer);
+    /**
+     * 单次索引调用的局部上下文，避免并发索引互相污染。
+     */
+    protected static class IndexContext {
+        protected HashSet<String> typeDeclarationSet = new HashSet<>();
+        protected HashSet<String> constructorDeclarationSet = new HashSet<>();
+        protected HashSet<String> methodDeclarationSet = new HashSet<>();
+        protected HashSet<String> fieldDeclarationSet = new HashSet<>();
+        protected HashSet<String> typeReferenceSet = new HashSet<>();
+        protected HashSet<String> constructorReferenceSet = new HashSet<>();
+        protected HashSet<String> methodReferenceSet = new HashSet<>();
+        protected HashSet<String> fieldReferenceSet = new HashSet<>();
+        protected HashSet<String> stringSet = new HashSet<>();
+        protected HashSet<String> superTypeNameSet = new HashSet<>();
+        protected HashSet<String> descriptorSet = new HashSet<>();
+
+        protected AnnotationIndexer annotationIndexer = new AnnotationIndexer(this);
+        protected ClassIndexer classIndexer = new ClassIndexer(this);
+        protected SignatureIndexer signatureIndexer = new SignatureIndexer(this);
+    }
+
+    protected static class ClassIndexer extends ClassVisitor {
+        protected IndexContext context;
+        protected FieldIndexer fieldIndexer;
+        protected MethodIndexer methodIndexer;
 
         protected String name;
 
-        public ClassIndexer() { super(Opcodes.ASM7); }
+        public ClassIndexer(IndexContext context) {
+            super(Opcodes.ASM7);
+            this.context = context;
+            this.fieldIndexer = new FieldIndexer(context, context.annotationIndexer);
+            this.methodIndexer = new MethodIndexer(context, context.annotationIndexer);
+        }
 
         @Override
         public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
             this.name = name;
-            typeDeclarationSet.add(name);
+            context.typeDeclarationSet.add(name);
 
             if (superName != null) {
-                superTypeNameSet.add(superName);
+                context.superTypeNameSet.add(superName);
             }
 
             if (interfaces != null) {
                 for (int i=interfaces.length-1; i>=0; i--) {
-                    superTypeNameSet.add(interfaces[i]);
+                    context.superTypeNameSet.add(interfaces[i]);
                 }
             }
         }
 
         @Override
         public AnnotationVisitor visitAnnotation(String desc, boolean visible) {
-            descriptorSet.add(desc);
-            return annotationIndexer;
+            context.descriptorSet.add(desc);
+            return context.annotationIndexer;
         }
 
         @Override
         public AnnotationVisitor visitTypeAnnotation(int typeRef, TypePath typePath, String desc, boolean visible) {
-            descriptorSet.add(desc);
-            return annotationIndexer;
+            context.descriptorSet.add(desc);
+            return context.annotationIndexer;
         }
 
         @Override
         public FieldVisitor visitField(int access, String name, String desc, String signature, Object value) {
-            fieldDeclarationSet.add(name);
-            descriptorSet.add(signature==null ? desc : signature);
+            context.fieldDeclarationSet.add(name);
+            context.descriptorSet.add(signature==null ? desc : signature);
             return fieldIndexer;
         }
 
         @Override
         public MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
             if ("<init>".equals(name)) {
-                constructorDeclarationSet.add(this.name);
+                context.constructorDeclarationSet.add(this.name);
             } else if (! "<clinit>".equals(name)) {
-                methodDeclarationSet.add(name);
+                context.methodDeclarationSet.add(name);
             }
 
-            descriptorSet.add(signature==null ? desc : signature);
+            context.descriptorSet.add(signature==null ? desc : signature);
 
             if (exceptions != null) {
                 for (int i=exceptions.length-1; i>=0; i--) {
-                    typeReferenceSet.add(exceptions[i]);
+                    context.typeReferenceSet.add(exceptions[i]);
                 }
             }
             return methodIndexer;
         }
     }
 
-    protected class SignatureIndexer extends SignatureVisitor {
-        SignatureIndexer() { super(Opcodes.ASM7); }
+    protected static class SignatureIndexer extends SignatureVisitor {
+        protected IndexContext context;
 
-        @Override public void visitClassType(String name) { typeReferenceSet.add(name); }
+        SignatureIndexer(IndexContext context) {
+            super(Opcodes.ASM7);
+            this.context = context;
+        }
+
+        @Override public void visitClassType(String name) { context.typeReferenceSet.add(name); }
     }
 
-    protected class AnnotationIndexer extends AnnotationVisitor {
-        public AnnotationIndexer() { super(Opcodes.ASM7); }
+    protected static class AnnotationIndexer extends AnnotationVisitor {
+        protected IndexContext context;
 
-        @Override public void visitEnum(String name, String desc, String value) { descriptorSet.add(desc); }
+        public AnnotationIndexer(IndexContext context) {
+            super(Opcodes.ASM7);
+            this.context = context;
+        }
+
+        @Override public void visitEnum(String name, String desc, String value) { context.descriptorSet.add(desc); }
 
         @Override
         public AnnotationVisitor visitAnnotation(String name, String desc) {
-            descriptorSet.add(desc);
+            context.descriptorSet.add(desc);
             return this;
         }
     }
 
-    protected class FieldIndexer extends FieldVisitor {
+    protected static class FieldIndexer extends FieldVisitor {
+        protected IndexContext context;
         protected AnnotationIndexer annotationIndexer;
 
-        public FieldIndexer(AnnotationIndexer annotationIndexer) {
+        public FieldIndexer(IndexContext context, AnnotationIndexer annotationIndexer) {
             super(Opcodes.ASM7);
+            this.context = context;
             this.annotationIndexer = annotationIndexer;
         }
 
         @Override
         public AnnotationVisitor visitAnnotation(String desc, boolean visible) {
-            descriptorSet.add(desc);
+            context.descriptorSet.add(desc);
             return annotationIndexer;
         }
 
         @Override
         public AnnotationVisitor visitTypeAnnotation(int typeRef, TypePath typePath, String desc, boolean visible) {
-            descriptorSet.add(desc);
+            context.descriptorSet.add(desc);
             return annotationIndexer;
         }
     }
 
-    protected class MethodIndexer extends MethodVisitor {
+    protected static class MethodIndexer extends MethodVisitor {
+        protected IndexContext context;
         protected AnnotationIndexer annotationIndexer;
 
-        public MethodIndexer(AnnotationIndexer annotationIndexer) {
+        public MethodIndexer(IndexContext context, AnnotationIndexer annotationIndexer) {
             super(Opcodes.ASM7);
+            this.context = context;
             this.annotationIndexer = annotationIndexer;
         }
 
         @Override
         public AnnotationVisitor visitAnnotation(String desc, boolean visible) {
-            descriptorSet.add(desc);
+            context.descriptorSet.add(desc);
             return annotationIndexer;
         }
 
         @Override
         public AnnotationVisitor visitTypeAnnotation(int typeRef, TypePath typePath, String desc, boolean visible) {
-            descriptorSet.add(desc);
+            context.descriptorSet.add(desc);
             return annotationIndexer;
         }
 
         @Override
         public AnnotationVisitor visitParameterAnnotation(int parameter, String desc, boolean visible) {
-            descriptorSet.add(desc);
+            context.descriptorSet.add(desc);
             return annotationIndexer;
         }
     }

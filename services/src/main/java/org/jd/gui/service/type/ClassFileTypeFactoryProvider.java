@@ -33,8 +33,8 @@ public class ClassFileTypeFactoryProvider extends AbstractTypeFactoryProvider {
         }
     }
 
-    // Create cache
-    protected Cache<URI, JavaType> cache = new Cache<>();
+    // Create cache (线程安全、有容量上限；value 为构造完成后不再修改的 JavaType)
+    protected Cache<URI, JavaType> cache = new Cache<>(256);
 
     @Override public String[] getSelectors() { return appendSelectors("*:file:*.class"); }
 

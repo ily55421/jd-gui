@@ -9,6 +9,7 @@ package org.jd.gui.service.type;
 
 import org.jd.gui.api.model.Type;
 import org.jd.gui.spi.TypeFactory;
+import org.jd.gui.util.concurrent.BoundedCache;
 import org.jd.gui.util.exception.ExceptionUtil;
 
 import javax.swing.*;
@@ -419,17 +420,34 @@ public abstract class AbstractTypeFactoryProvider implements TypeFactory {
     protected static final ImageIcon[] FIELD_ICONS = mergeIcons(FINAL_STATIC_FIELD_ICONS, ABSTRACT_OVERLAY_ICON, 0, 100);
     protected static final ImageIcon[] METHOD_ICONS = mergeIcons(FINAL_STATIC_METHOD_ICONS, ABSTRACT_OVERLAY_ICON, 0, 100);
 
-    // Cache
-    protected static class Cache<K, V> extends LinkedHashMap<K, V> {
+    // 线程安全的 LRU 缓存（容量上限）
+    protected static class Cache<K, V> {
         public static final int CACHE_MAX_ENTRIES = 100;
 
+        protected final BoundedCache<K, V> cache;
+
         public Cache() {
-            super(CACHE_MAX_ENTRIES*3/2, 0.7f, true);
+            this(CACHE_MAX_ENTRIES);
         }
 
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
-            return size() > CACHE_MAX_ENTRIES;
+        public Cache(int maxEntries) {
+            cache = new BoundedCache<>(maxEntries, maxEntries * 1024L, value -> 1L);
+        }
+
+        public V get(K key) {
+            return cache.get(key);
+        }
+
+        public V put(K key, V value) {
+            return cache.put(key, value);
+        }
+
+        public boolean containsKey(K key) {
+            return cache.containsKey(key);
+        }
+
+        public void clear() {
+            cache.clear();
         }
     }
 }

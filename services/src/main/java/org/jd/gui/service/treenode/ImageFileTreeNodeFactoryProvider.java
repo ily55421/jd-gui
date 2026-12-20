@@ -10,20 +10,28 @@ package org.jd.gui.service.treenode;
 import org.jd.gui.api.API;
 import org.jd.gui.api.feature.*;
 import org.jd.gui.api.model.Container;
+import org.jd.gui.util.concurrent.TaskManager;
 import org.jd.gui.util.exception.ExceptionUtil;
 import org.jd.gui.view.data.TreeNodeBean;
 
 import javax.imageio.ImageIO;
+import javax.imageio.ImageReadParam;
+import javax.imageio.ImageReader;
+import javax.imageio.stream.ImageInputStream;
 import javax.swing.*;
 import javax.swing.tree.DefaultMutableTreeNode;
 import java.awt.*;
+import java.awt.image.BufferedImage;
 import java.io.File;
-import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
+import java.util.Iterator;
+import java.util.concurrent.Future;
 
 public class ImageFileTreeNodeFactoryProvider extends FileTreeNodeFactoryProvider {
     protected static final ImageIcon ICON = new ImageIcon(ImageFileTreeNodeFactoryProvider.class.getClassLoader().getResource("org/jd/gui/images/file-image.gif"));
+    protected static final int PREVIEW_MAX_WIDTH = 1600;
+    protected static final int PREVIEW_MAX_HEIGHT = 1200;
 
     @Override public String[] getSelectors() { return appendSelectors("*:file:*.gif", "*:file:*.jpg", "*:file:*.png"); }
 
@@ -47,23 +55,89 @@ public class ImageFileTreeNodeFactoryProvider extends FileTreeNodeFactoryProvide
         }
     }
 
-    protected static class ImagePage extends JPanel implements UriGettable {
+    protected static class ImagePage extends JPanel implements UriGettable, Disposable {
         protected Container.Entry entry;
+        protected volatile boolean disposed = false;
+        protected volatile Future<?> loadFuture;
+        protected JLabel label;
 
-        public ImagePage(Container.Entry entry) {
+        public ImagePage(final Container.Entry entry) {
             super(new BorderLayout());
-
             this.entry = entry;
 
-            try (InputStream is = entry.getInputStream()) {
-                JScrollPane scrollPane = new JScrollPane(new JLabel(new ImageIcon(ImageIO.read(is))));
+            label = new JLabel("Loading image...", SwingConstants.CENTER);
+            JScrollPane scrollPane = new JScrollPane(label);
+            scrollPane.getHorizontalScrollBar().setUnitIncrement(16);
+            scrollPane.getVerticalScrollBar().setUnitIncrement(16);
+            add(scrollPane, BorderLayout.CENTER);
 
-                scrollPane.getHorizontalScrollBar().setUnitIncrement(16);
-                scrollPane.getVerticalScrollBar().setUnitIncrement(16);
+            loadFuture = TaskManager.getInstance().cpuExecutor().submit(() -> {
+                ImageIcon icon = loadScaledImage(entry);
+                if (Thread.currentThread().isInterrupted()) {
+                    return;
+                }
+                SwingUtilities.invokeLater(() -> {
+                    if (disposed) {
+                        return;
+                    }
+                    if (icon != null) {
+                        label.setText(null);
+                        label.setIcon(icon);
+                    } else {
+                        label.setText("Unable to decode image");
+                    }
+                    revalidate();
+                    repaint();
+                });
+            });
+        }
 
-                add(scrollPane, BorderLayout.CENTER);
-            } catch (IOException e) {
-                assert ExceptionUtil.printStackTrace(e);
+        /**
+         * 后台按显示上限做降采样解码，避免大图完整解码造成内存峰值。
+         */
+        protected static ImageIcon loadScaledImage(Container.Entry entry) {
+            try (InputStream is = entry.getInputStream();
+                 ImageInputStream iis = ImageIO.createImageInputStream(is)) {
+                if (iis == null) {
+                    return null;
+                }
+                Iterator<ImageReader> readers = ImageIO.getImageReaders(iis);
+                if (!readers.hasNext()) {
+                    return null;
+                }
+                ImageReader reader = readers.next();
+                try {
+                    reader.setInput(iis, true, true);
+                    int width = reader.getWidth(0);
+                    int height = reader.getHeight(0);
+                    int subsampling = Math.max(1, Math.max(
+                            (width + PREVIEW_MAX_WIDTH - 1) / PREVIEW_MAX_WIDTH,
+                            (height + PREVIEW_MAX_HEIGHT - 1) / PREVIEW_MAX_HEIGHT));
+                    BufferedImage image;
+                    if (subsampling > 1) {
+                        ImageReadParam param = reader.getDefaultReadParam();
+                        param.setSourceSubsampling(subsampling, subsampling, 0, 0);
+                        image = reader.read(0, param);
+                    } else {
+                        image = reader.read(0);
+                    }
+                    return (image == null) ? null : new ImageIcon(image);
+                } finally {
+                    reader.dispose();
+                }
+            } catch (Throwable t) {
+                assert ExceptionUtil.printStackTrace(t);
+                return null;
+            }
+        }
+
+        @Override
+        public void dispose() {
+            disposed = true;
+            Future<?> future = loadFuture;
+            loadFuture = null;
+            if (future != null) {
+                future.cancel(true);
             }
         }
 

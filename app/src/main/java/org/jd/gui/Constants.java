@@ -10,11 +10,13 @@ package org.jd.gui;
 public class Constants {
 	public static final String APP_NAME = "JD-GUI";
 
-	public static final int DEFAULT_WIDTH = 600;
-	public static final int DEFAULT_HEIGHT = 400;
+	public static final int DEFAULT_WIDTH = 1000;
+	public static final int DEFAULT_HEIGHT = 700;
 
-	public static final int MINIMAL_WIDTH = 500;
-	public static final int MINIMAL_HEIGHT = 160;
+	public static final int MINIMAL_WIDTH = 760;
+	public static final int MINIMAL_HEIGHT = 480;
+
+	public static final int DEFAULT_TREE_DIVIDER_WIDTH = 260;
 
 	public static final String CONFIG_FILENAME = "jd-gui.cfg";
 
