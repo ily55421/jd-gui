@@ -63,6 +63,7 @@ public class MainController implements API {
     protected PreferencesController preferencesController;
     protected SearchInConstantPoolsController searchInConstantPoolsController;
     protected SaveAllSourcesController saveAllSourcesController;
+    protected ExportJavaProjectController exportJavaProjectController;
     protected SelectLocationController selectLocationController;
     protected AboutController aboutController;
     protected SourceLoaderService sourceLoaderService;
@@ -89,6 +90,7 @@ public class MainController implements API {
                 e -> onClose(),
                 e -> onSaveSource(),
                 e -> onSaveAllSources(),
+                e -> onExportJavaProject(),
                 e -> onExit(),
                 e -> onCopy(),
                 e -> onPaste(),
@@ -153,6 +155,7 @@ public class MainController implements API {
                 // Background controller creation
                 JFrame mainFrame = mainView.getMainFrame();
                 saveAllSourcesController = new SaveAllSourcesController(MainController.this, mainFrame);
+                exportJavaProjectController = new ExportJavaProjectController(MainController.this, mainFrame, (message, error) -> mainView.setStatus(message, error));
                 containerChangeListeners.add(openTypeController = new OpenTypeController(MainController.this, executor, mainFrame));
                 containerChangeListeners.add(openTypeHierarchyController = new OpenTypeHierarchyController(MainController.this, executor, mainFrame));
                 goToController = new GoToController(configuration, mainFrame);
@@ -284,6 +287,53 @@ public class MainController implements API {
                     } else {
                         saveAllSourcesController.show(org.jd.gui.util.concurrent.TaskManager.getInstance().exportExecutor(), sourcesSavable, selectedFile);
                     }
+                }
+            }
+        }
+    }
+
+    protected void onExportJavaProject() {
+        if ((exportJavaProjectController != null) && !exportJavaProjectController.isActivated()) {
+            JComponent currentPanel = mainView.getSelectedMainPanel();
+
+            if (currentPanel instanceof JavaProjectExportable) {
+                Container container = ((JavaProjectExportable)currentPanel).getContainer();
+                JFrame mainFrame = mainView.getMainFrame();
+
+                String containerType = (container == null) ? null : container.getType();
+                if (!"war".equals(containerType) && !"jar".equals(containerType)) {
+                    JOptionPane.showMessageDialog(mainFrame, "Export Java Project only supports WAR and JAR containers.", "Export Java Project", JOptionPane.INFORMATION_MESSAGE);
+                    return;
+                }
+
+                JFileChooser chooser = new JFileChooser();
+
+                chooser.setDialogTitle("Export Java Project: select destination directory");
+                chooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+                chooser.setAcceptAllFileFilterUsed(false);
+                chooser.setCurrentDirectory(configuration.getRecentSaveDirectory());
+
+                if (chooser.showSaveDialog(mainFrame) == JFileChooser.APPROVE_OPTION) {
+                    File selectedFile = chooser.getSelectedFile();
+
+                    if (selectedFile.exists() && !selectedFile.isDirectory()) {
+                        JOptionPane.showMessageDialog(mainFrame, "The selected path is not a directory:\n" + selectedFile.getAbsolutePath(), "Export Java Project", JOptionPane.ERROR_MESSAGE);
+                        return;
+                    }
+                    if (selectedFile.isDirectory()) {
+                        String[] children = selectedFile.list();
+
+                        if ((children != null) && (children.length > 0)) {
+                            String message = "The directory '" + selectedFile.getAbsolutePath() + "' is not empty.\nFiles with the same names will be overwritten.\nDo you want to continue?";
+
+                            if (JOptionPane.showConfirmDialog(mainFrame, message, "Are you sure?", JOptionPane.YES_NO_OPTION) != JOptionPane.YES_OPTION) {
+                                return;
+                            }
+                        }
+                    }
+
+                    configuration.setRecentSaveDirectory(chooser.getCurrentDirectory());
+                    exportJavaProjectController.show(org.jd.gui.util.concurrent.TaskManager.getInstance().exportExecutor(), container, selectedFile);
                 }
             }
         }

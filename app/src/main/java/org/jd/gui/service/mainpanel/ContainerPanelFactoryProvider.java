@@ -10,6 +10,7 @@ package org.jd.gui.service.mainpanel;
 import org.jd.gui.api.API;
 import org.jd.gui.api.feature.ContentIndexable;
 import org.jd.gui.api.feature.SourcesSavable;
+import org.jd.gui.api.feature.JavaProjectExportable;
 import org.jd.gui.api.feature.UriGettable;
 import org.jd.gui.api.model.Container;
 import org.jd.gui.api.model.Indexes;
@@ -45,7 +46,7 @@ public class ContainerPanelFactoryProvider implements PanelFactory {
         return (T)new ContainerPanel(api, container);
     }
 
-    protected class ContainerPanel extends TreeTabbedPanel implements ContentIndexable, SourcesSavable, org.jd.gui.api.feature.Disposable {
+    protected class ContainerPanel extends TreeTabbedPanel implements ContentIndexable, SourcesSavable, JavaProjectExportable, org.jd.gui.api.feature.Disposable {
         protected Container container;
         protected Container.Entry entry;
 
@@ -108,6 +109,10 @@ public class ContainerPanelFactoryProvider implements PanelFactory {
                 }
             };
         }
+
+        // --- JavaProjectExportable --- //
+        @Override
+        public Container getContainer() { return container; }
 
         // --- SourcesSavable --- //
         @Override

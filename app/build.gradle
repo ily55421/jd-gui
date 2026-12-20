@@ -2,7 +2,7 @@ apply plugin: 'java'
 
 dependencies {
     implementation project(':api')
-    runtimeOnly project(':services')
+    implementation project(':services')
     testImplementation project(':services')
     testImplementation "junit:junit:${rootProject.junitVersion}"
     testRuntimeOnly project(':services')
