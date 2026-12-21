@@ -5,9 +5,11 @@ import org.jd.gui.api.feature.TreeNodeExpandable;
 import org.jd.gui.controller.StubApi;
 import org.junit.Test;
 
+import javax.swing.JTree;
 import javax.swing.SwingUtilities;
 import javax.swing.tree.DefaultMutableTreeNode;
 import javax.swing.tree.DefaultTreeModel;
+import javax.swing.tree.TreePath;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -238,6 +240,57 @@ public class AsyncTreeLoaderTest {
             assertEquals(1500, childCount[0]);
         } finally {
             pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void replacingLoadingRowsPreservesExpansionAndRespectsUserCollapse() throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        AsyncTreeLoader loader = new AsyncTreeLoader(new StubApi(), pool, 2);
+        try {
+            TestNode expanded = new TestNode(5);
+            TestNode collapsed = new TestNode(3);
+            DefaultMutableTreeNode root = new DefaultMutableTreeNode("root");
+            root.add(expanded);
+            root.add(collapsed);
+            DefaultTreeModel model = new DefaultTreeModel(root);
+            JTree[] tree = new JTree[1];
+            CountDownLatch release = new CountDownLatch(1);
+            CountDownLatch done = new CountDownLatch(2);
+            java.util.function.Supplier<List<DefaultMutableTreeNode>> supplier = () -> {
+                try {
+                    assertTrue("test must release the loader", release.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+                return expanded.computeChildNodes(new StubApi());
+            };
+            try {
+                onEdt(() -> {
+                    tree[0] = new JTree(model);
+                    tree[0].setRootVisible(false);
+                    loader.loadCustom(expanded, model, supplier, done::countDown);
+                    loader.loadCustom(collapsed, model, supplier, done::countDown);
+                    tree[0].expandPath(new TreePath(expanded.getPath()));
+                    TreePath collapsePath = new TreePath(collapsed.getPath());
+                    tree[0].expandPath(collapsePath);
+                    tree[0].collapsePath(collapsePath);
+                });
+            } finally {
+                release.countDown();
+            }
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+            onEdt(() -> {
+                TreePath expandedPath = new TreePath(expanded.getPath());
+                assertTrue("loading must not collapse expanded directories", tree[0].isExpanded(expandedPath));
+                assertTrue(tree[0].getRowForPath(expandedPath.pathByAddingChild(expanded.getChildAt(0))) >= 0);
+                assertFalse("loading must not undo the user's collapse", tree[0].isExpanded(new TreePath(collapsed.getPath())));
+            });
+        } finally {
+            onEdt(loader::dispose);
+            pool.shutdown();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
         }
     }
 }

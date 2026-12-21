@@ -282,20 +282,9 @@ public class AsyncTreeLoader {
         if (disposed || !isCurrent(node, requestId, State.LOADING)) {
             return;
         }
-        if (start == 0) {
-            int oldCount = node.getChildCount();
-            if (oldCount > 0) {
-                int[] removedIndices = new int[oldCount];
-                Object[] removedChildren = new Object[oldCount];
-                for (int i = 0; i < oldCount; i++) {
-                    removedIndices[i] = i;
-                    removedChildren[i] = node.getChildAt(i);
-                }
-                node.removeAllChildren();
-                model.nodesWereRemoved(node, removedIndices, removedChildren);
-            }
-        }
-
+        int oldCount = (start == 0) ? node.getChildCount() : 0;
+        // 先插入首批真实节点，再移除占位：不能让已展开的父节点瞬间变成叶子，
+        // 否则 JTree 会清除展开状态，隐藏根节点时整个目录树将一直空白。
         int end = Math.min(children.size(), start + batchSize);
         if (end > start) {
             int base = node.getChildCount();
@@ -306,6 +295,17 @@ public class AsyncTreeLoader {
                 addedIndices[i - start] = base + (i - start);
             }
             model.nodesWereInserted(node, addedIndices);
+        }
+
+        if (oldCount > 0) {
+            int[] removedIndices = new int[oldCount];
+            Object[] removedChildren = new Object[oldCount];
+            for (int i = oldCount - 1; i >= 0; i--) {
+                removedIndices[i] = i;
+                removedChildren[i] = node.getChildAt(i);
+                node.remove(i);
+            }
+            model.nodesWereRemoved(node, removedIndices, removedChildren);
         }
 
         if (end < children.size()) {

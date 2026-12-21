@@ -64,7 +64,12 @@ public class TreeTabbedPanel<T extends DefaultMutableTreeNode & ContainerEntryGe
         tree.setMinimumSize(new Dimension(org.jd.gui.util.swing.UiTokens.TREE_MIN_WIDTH, 10));
         tree.setExpandsSelectedPaths(true);
         tree.setCellRenderer(new TreeNodeRenderer());
-        tree.addTreeSelectionListener(e -> treeNodeChanged((T)tree.getLastSelectedPathComponent()));
+        tree.addTreeSelectionListener(e -> {
+            Object node = tree.getLastSelectedPathComponent();
+            if ((node instanceof ContainerEntryGettable) && (node instanceof UriGettable)) {
+                treeNodeChanged((T) node);
+            }
+        });
         tree.addTreeExpansionListener(new TreeExpansionListener() {
             @Override
             public void treeExpanded(TreeExpansionEvent e) {
@@ -82,7 +87,8 @@ public class TreeTabbedPanel<T extends DefaultMutableTreeNode & ContainerEntryGe
                 if (SwingUtilities.isRightMouseButton(e)) {
                     TreePath path = tree.getPathForLocation(e.getX(), e.getY());
 
-                    if (path != null) {
+                    if ((path != null) && (path.getLastPathComponent() instanceof ContainerEntryGettable)
+                            && (path.getLastPathComponent() instanceof UriGettable)) {
                         tree.setSelectionPath(path);
 
                         T node = (T)path.getLastPathComponent();
@@ -140,7 +146,16 @@ public class TreeTabbedPanel<T extends DefaultMutableTreeNode & ContainerEntryGe
      * 供容器根节点等非 TreeNodeExpandable 节点异步加载子项（后台计算 + EDT 分批挂载）。
      */
     protected void loadCustomNode(DefaultMutableTreeNode node, Supplier<List<DefaultMutableTreeNode>> supplier, Runnable onLoaded) {
-        asyncTreeLoader.loadCustom(node, (DefaultTreeModel) tree.getModel(), supplier, onLoaded);
+        if (!SwingUtilities.isEventDispatchThread()) {
+            SwingUtilities.invokeLater(() -> loadCustomNode(node, supplier, onLoaded));
+            return;
+        }
+        DefaultTreeModel model = (DefaultTreeModel) tree.getModel();
+        asyncTreeLoader.loadCustom(node, model, supplier, onLoaded);
+        if ((node == model.getRoot()) && !tree.isRootVisible()) {
+            // 空根节点安装模型时 JTree 不会自动展开；插入加载提示后显式展开隐藏根。
+            tree.expandPath(new TreePath(node.getPath()));
+        }
     }
 
     public int getInitialDividerLocation() {
