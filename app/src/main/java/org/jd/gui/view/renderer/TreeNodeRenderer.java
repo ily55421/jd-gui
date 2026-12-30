@@ -20,28 +20,32 @@ public class TreeNodeRenderer implements TreeCellRenderer {
     protected Color backgroundSelectionColor;
     protected Color backgroundSelectionNoFocusColor;
     protected Color textNonSelectionColor;
-    protected Color backgroundNonSelectionColor;
     protected Color textDisabledColor;
 
+    protected Color selectionFill;
     protected JPanel panel;
     protected JLabel icon, label;
 
     public TreeNodeRenderer() {
-        panel = new JPanel(new BorderLayout());
+        panel = new JPanel(new BorderLayout()) {
+            @Override protected void paintComponent(Graphics graphics) {
+                super.paintComponent(graphics);
+                if (selectionFill != null) {
+                    Graphics2D g = (Graphics2D) graphics.create();
+                    g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                    g.setColor(selectionFill);
+                    g.fillRoundRect(0, 1, getWidth(), Math.max(0, getHeight() - 2), 7, 7);
+                    g.dispose();
+                }
+            }
+        };
         panel.add(icon = new JLabel(), BorderLayout.WEST);
         panel.add(label = new JLabel(), BorderLayout.CENTER);
         panel.setOpaque(false);
 
         icon.setOpaque(false);
         icon.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 2));
-        label.setOpaque(false);
-
-        Insets margins = UIManager.getInsets("Tree.rendererMargins");
-        if (margins != null) {
-            label.setBorder(BorderFactory.createEmptyBorder(margins.top, margins.left, margins.bottom, margins.right));
-        } else {
-            label.setBorder(BorderFactory.createEmptyBorder(0, UiTokens.SPACE_XS, 0, UiTokens.SPACE_XS));
-        }
+        label.setBorder(BorderFactory.createEmptyBorder(0, UiTokens.SPACE_XS, 0, UiTokens.SPACE_SM));
         refreshColors();
     }
 
@@ -49,11 +53,10 @@ public class TreeNodeRenderer implements TreeCellRenderer {
 
     protected void refreshColors() {
         lastThemeBackground = UiTokens.background();
-        textSelectionColor = UiTokens.selectionForeground();
-        backgroundSelectionColor = UiTokens.selectionBackground();
-        backgroundSelectionNoFocusColor = UiTokens.blend(backgroundSelectionColor, UiTokens.background(), 0.35f);
-        textNonSelectionColor = UiTokens.foreground();
-        backgroundNonSelectionColor = UiTokens.cardBackground();
+        backgroundSelectionColor = UiTokens.workspaceSelection();
+        backgroundSelectionNoFocusColor = UiTokens.blend(backgroundSelectionColor, UiTokens.workspaceBackground(), 0.45f);
+        textSelectionColor = UiTokens.ensureContrast(UiTokens.foreground(), backgroundSelectionColor, UiTokens.BODY_CONTRAST_RATIO);
+        textNonSelectionColor = UiTokens.ensureContrast(UiTokens.foreground(), UiTokens.workspaceBackground(), UiTokens.BODY_CONTRAST_RATIO);
         textDisabledColor = UiTokens.disabledForeground();
         if (icon != null) {
             icon.setForeground(textNonSelectionColor);
@@ -70,6 +73,7 @@ public class TreeNodeRenderer implements TreeCellRenderer {
     @Override
     public Component getTreeCellRendererComponent(JTree tree, Object value, boolean selected, boolean expanded, boolean leaf, int row, boolean hasFocus) {
         refreshColorsIfThemeChanged();
+        label.setFont(tree.getFont());
         Object data = ((DefaultMutableTreeNode)value).getUserObject();
 
         if (data instanceof TreeNodeData) {
@@ -81,20 +85,9 @@ public class TreeNodeRenderer implements TreeCellRenderer {
             label.setText("" + data);
         }
 
-        if (selected) {
-            label.setOpaque(true);
-            if (hasFocus) {
-                label.setForeground(textSelectionColor);
-                label.setBackground(backgroundSelectionColor);
-            } else {
-                // 真实失焦状态：保留选中背景但降低对比，避免误显示为当前焦点
-                label.setForeground(textNonSelectionColor);
-                label.setBackground(backgroundSelectionNoFocusColor);
-            }
-        } else {
-            label.setForeground(textNonSelectionColor);
-            label.setOpaque(false);
-        }
+        selectionFill = selected ? (hasFocus ? backgroundSelectionColor : backgroundSelectionNoFocusColor) : null;
+        label.setForeground(!tree.isEnabled() ? textDisabledColor
+                : selected && hasFocus ? textSelectionColor : textNonSelectionColor);
 
         return panel;
     }

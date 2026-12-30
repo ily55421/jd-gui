@@ -10,6 +10,7 @@ package org.jd.gui.view.component.panel;
 import org.jd.gui.api.API;
 import org.jd.gui.api.feature.*;
 import org.jd.gui.service.platform.PlatformService;
+import org.jd.gui.util.swing.UiTokens;
 
 import javax.swing.*;
 import java.awt.*;
@@ -32,18 +33,13 @@ public class MainTabbedPanel<T extends JComponent & UriGettable> extends TabbedP
     public void create() {
         setLayout(cardLayout = new CardLayout());
 
-        Color bg = darker(getBackground());
-
-        if (PlatformService.getInstance().isWindows()) {
-            setBackground(bg);
-        }
+        setBackground(UiTokens.workspaceBackground());
 
         // panel //
         JPanel panel = new JPanel();
         panel.setLayout(new BoxLayout(panel, BoxLayout.X_AXIS));
-        panel.setBackground(bg);
-
-        Color fontColor = panel.getBackground().darker();
+        panel.setBackground(getBackground());
+        Color fontColor = UiTokens.mutedForeground();
 
         panel.add(Box.createHorizontalGlue());
 
@@ -52,13 +48,11 @@ public class MainTabbedPanel<T extends JComponent & UriGettable> extends TabbedP
         box.setBackground(panel.getBackground());
         box.add(Box.createVerticalGlue());
 
-        JLabel title = newLabel("No files are open", fontColor);
-        title.setFont(title.getFont().deriveFont(Font.BOLD, title.getFont().getSize()+8));
-
+        JLabel title = newLabel("No files are open", UiTokens.foreground());
+        title.setFont(title.getFont().deriveFont(Font.BOLD, title.getFont().getSize() + 8f));
         box.add(title);
-        box.add(newLabel("Open a file with menu \"File > Open File...\"", fontColor));
-        box.add(newLabel("Open recent files with menu \"File > Recent Files\"", fontColor));
-        box.add(newLabel("Drag and drop files from " + getFileManagerLabel(), fontColor));
+        box.add(Box.createVerticalStrut(UiTokens.SPACE_SM));
+        box.add(newLabel("Open a file from the File menu or drag it in from " + getFileManagerLabel() + ".", fontColor));
         box.add(Box.createVerticalGlue());
 
         panel.add(box);
@@ -94,8 +88,6 @@ public class MainTabbedPanel<T extends JComponent & UriGettable> extends TabbedP
             }
         });
 		add("tabs", tabbedPane);
-
-		setBorder(BorderFactory.createMatteBorder(1, 0, 0, 0, darker(darker(bg))));
 	}
 
 	protected String getFileManagerLabel() {

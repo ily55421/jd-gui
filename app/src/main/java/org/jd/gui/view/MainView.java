@@ -16,6 +16,7 @@ import org.jd.gui.service.platform.PlatformService;
 import org.jd.gui.util.exception.ExceptionUtil;
 import org.jd.gui.view.component.FindPanel;
 import org.jd.gui.view.component.IconButton;
+import org.jd.gui.view.component.WorkspaceIcon;
 import org.jd.gui.view.component.panel.MainTabbedPanel;
 import javax.swing.*;
 import javax.swing.border.Border;
@@ -189,20 +190,24 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
             JPanel panel = new JPanel();
             panel.setLayout(new BorderLayout());
             toolBar = new JToolBar();
+            toolBar.setBackground(UiTokens.workspaceChrome());
+            toolBar.setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createMatteBorder(0, 0, 1, 0, UiTokens.workspaceSeparator()),
+                    BorderFactory.createEmptyBorder(UiTokens.SPACE_XS, UiTokens.SPACE_SM, UiTokens.SPACE_XS, UiTokens.SPACE_SM)));
             toolBar.setFloatable(false);
             toolBar.setRollover(true);
             toolBar.getAccessibleContext().setAccessibleName("Main toolbar");
-            toolBar.add(new IconButton(openAction));
-            toolBar.addSeparator();
-            toolBar.add(new IconButton(openTypeAction));
-            toolBar.add(new IconButton(searchAction));
-            toolBar.addSeparator();
-            IconButton exportJavaProjectButton = new IconButton("Export Java Project", exportJavaProjectAction);
-            exportJavaProjectButton.setToolTipText("Export the current WAR/JAR as a Maven project");
-            toolBar.add(exportJavaProjectButton);
-            toolBar.addSeparator();
-            toolBar.add(new IconButton(backwardAction));
-            toolBar.add(new IconButton(forwardAction));
+            toolBar.add(toolbarButton(null, openAction, WorkspaceIcon.OPEN));
+            toolBar.addSeparator(new Dimension(8, 1));
+            toolBar.add(toolbarButton(null, openTypeAction, WorkspaceIcon.TYPE));
+            toolBar.add(toolbarButton(null, searchAction, WorkspaceIcon.SEARCH));
+            toolBar.addSeparator(new Dimension(8, 1));
+            IconButton exportButton = toolbarButton("Export Java Project", exportJavaProjectAction, WorkspaceIcon.EXPORT);
+            exportButton.setToolTipText("Export the current WAR/JAR as a Maven project");
+            toolBar.add(exportButton);
+            toolBar.addSeparator(new Dimension(8, 1));
+            toolBar.add(toolbarButton(null, backwardAction, WorkspaceIcon.BACK));
+            toolBar.add(toolbarButton(null, forwardAction, WorkspaceIcon.FORWARD));
             panel.add(toolBar, BorderLayout.PAGE_START);
 
             mainTabbedPanel = new MainTabbedPanel(api);
@@ -282,11 +287,18 @@ public class MainView<T extends JComponent & UriGettable> implements UriOpenable
             mainFrame.add(panel, BorderLayout.CENTER);
             statusLabel = new JLabel(" ");
             statusLabel.setBorder(org.jd.gui.util.swing.UiTokens.statusBarBorder());
+            statusLabel.setBackground(UiTokens.workspaceChrome());
             statusLabel.setForeground(org.jd.gui.util.swing.UiTokens.mutedForeground());
             statusLabel.setOpaque(true);
             statusLabel.getAccessibleContext().setAccessibleName("Status");
             mainFrame.add(statusLabel, BorderLayout.SOUTH);
         });
+    }
+
+    private static IconButton toolbarButton(String text, Action action, WorkspaceIcon icon) {
+        IconButton button = new IconButton(text, action);
+        button.setIcon(icon);
+        return button;
     }
 
     public void show(Point location, Dimension size, boolean maximize) {

@@ -39,6 +39,7 @@ public class UiTokensTest {
             assertTrue(UiTokens.contrastRatio(UiTokens.mutedForeground(), UiTokens.background()) >= 4.5);
             assertTrue(UiTokens.contrastRatio(UiTokens.errorForeground(), UiTokens.background()) >= 4.5);
             assertTrue(UiTokens.contrastRatio(UiTokens.focusRing(), UiTokens.background()) >= 3.0);
+            assertWorkspaceContrast();
 
             Color darkPanel = new Color(0x1E1E1E);
             UIManager.put("Panel.background", darkPanel);
@@ -54,6 +55,7 @@ public class UiTokensTest {
             assertTrue(UiTokens.contrastRatio(UiTokens.errorForeground(), UiTokens.background()) >= 4.5);
             assertTrue(UiTokens.contrastRatio(UiTokens.focusRing(), UiTokens.background()) >= 3.0);
             assertTrue(UiTokens.contrastRatio(UiTokens.editorForeground(), UiTokens.editorBackground()) >= 4.5);
+            assertWorkspaceContrast();
         } finally {
             restore("Panel.background", oldPanelBg);
             restore("Label.background", oldLabelBg);
@@ -61,6 +63,12 @@ public class UiTokensTest {
             restore("TextArea.background", oldTextBg);
             restore("TextArea.foreground", oldTextFg);
         }
+    }
+
+    private static void assertWorkspaceContrast() {
+        assertTrue(UiTokens.contrastRatio(UiTokens.workspaceAccent(), UiTokens.workspaceBackground()) >= 3.0);
+        assertTrue(UiTokens.contrastRatio(UiTokens.foreground(), UiTokens.workspaceChrome()) >= 4.5);
+        assertTrue(UiTokens.contrastRatio(UiTokens.foreground(), UiTokens.workspaceSelection()) >= 4.5);
     }
 
     @Test

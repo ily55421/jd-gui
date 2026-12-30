@@ -75,11 +75,24 @@ public class IconButton extends JButton {
     @Override
     public Dimension getPreferredSize() {
         Dimension preferred = super.getPreferredSize();
-        int height = Math.max(preferred.height, UiTokens.toolbarButtonSize());
-        return new Dimension(preferred.width, height);
+        int size = UiTokens.toolbarButtonSize();
+        return new Dimension(Math.max(preferred.width, size), Math.max(preferred.height, size));
+    }
+
+    @Override
+    protected void paintComponent(Graphics graphics) {
+        ButtonModel model = getModel();
+        if (model.isEnabled() && (model.isRollover() || (model.isPressed() && model.isArmed()))) {
+            Graphics2D g = (Graphics2D) graphics.create();
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g.setColor(model.isPressed() && model.isArmed() ? UiTokens.workspaceSelection() : UiTokens.workspaceHover());
+            g.fillRoundRect(1, 1, getWidth() - 2, getHeight() - 2, 8, 8);
+            g.dispose();
+        }
+        super.paintComponent(graphics);
     }
 
     protected void refreshBorder() {
-        setBorder(UiTokens.iconButtonBorder(isFocusOwner(), getModel().isRollover(), getModel().isPressed()));
+        setBorder(UiTokens.iconButtonBorder(isFocusOwner(), false, false));
     }
 }

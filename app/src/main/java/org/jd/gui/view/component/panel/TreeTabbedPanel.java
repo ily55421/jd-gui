@@ -12,7 +12,9 @@ import org.jd.gui.api.feature.*;
 import org.jd.gui.util.concurrent.TaskManager;
 import org.jd.gui.api.model.TreeNodeData;
 import org.jd.gui.util.exception.ExceptionUtil;
+import org.jd.gui.util.swing.UiTokens;
 import org.jd.gui.view.component.Tree;
+import org.jd.gui.view.component.WorkspaceSplitPane;
 import org.jd.gui.view.renderer.TreeNodeRenderer;
 
 import javax.swing.*;
@@ -61,7 +63,11 @@ public class TreeTabbedPanel<T extends DefaultMutableTreeNode & ContainerEntryGe
         asyncTreeLoader = new AsyncTreeLoader(api,
                 TaskManager.getInstance().scope(TaskManager.containerScopeKey(uri)));
         tree.setShowsRootHandles(true);
-        tree.setMinimumSize(new Dimension(org.jd.gui.util.swing.UiTokens.TREE_MIN_WIDTH, 10));
+        tree.setMinimumSize(new Dimension(UiTokens.TREE_MIN_WIDTH, 10));
+        tree.setBackground(UiTokens.workspaceBackground());
+        tree.setRowHeight(Math.max(UiTokens.controlHeight(tree), 24));
+        tree.putClientProperty("JTree.lineStyle", "None");
+        tree.setBorder(BorderFactory.createEmptyBorder(UiTokens.SPACE_XS, UiTokens.SPACE_XS, UiTokens.SPACE_XS, 0));
         tree.setExpandsSelectedPaths(true);
         tree.setCellRenderer(new TreeNodeRenderer());
         tree.addTreeSelectionListener(e -> {
@@ -116,7 +122,10 @@ public class TreeTabbedPanel<T extends DefaultMutableTreeNode & ContainerEntryGe
 
         setLayout(new BorderLayout());
 
-        splitter = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, new JScrollPane(tree), tabbedPanel);
+        JScrollPane treeScroll = new JScrollPane(tree);
+        treeScroll.setBorder(BorderFactory.createEmptyBorder());
+        treeScroll.setViewportBorder(null);
+        splitter = new WorkspaceSplitPane(treeScroll, tabbedPanel);
         splitter.setResizeWeight(0.2);
         splitter.setDividerLocation(getInitialDividerLocation());
         splitter.addPropertyChangeListener(JSplitPane.DIVIDER_LOCATION_PROPERTY, evt -> {

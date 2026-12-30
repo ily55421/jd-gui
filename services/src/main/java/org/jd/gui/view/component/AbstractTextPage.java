@@ -96,6 +96,8 @@ public class AbstractTextPage extends JPanel implements LineNumberNavigable, Con
         applyEditorColors();
 
         scrollPane = new RTextScrollPane(textArea);
+        scrollPane.setBorder(BorderFactory.createEmptyBorder());
+        scrollPane.setViewportBorder(null);
         scrollPane.setFoldIndicatorEnabled(true);
         scrollPane.setFont(textArea.getFont());
 

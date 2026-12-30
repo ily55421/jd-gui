@@ -14,6 +14,10 @@ test {
     maxHeapSize = '4g'
     systemProperty 'jdgui.test.demwar', rootProject.file('dem.war').absolutePath
     systemProperty 'jdgui.test.tmpdir', layout.buildDirectory.dir('tmp/integration').get().asFile.absolutePath
+    def sampleJar = providers.systemProperty('jdgui.test.jar')
+    if (sampleJar.isPresent()) {
+        systemProperty 'jdgui.test.jar', rootProject.file(sampleJar.get()).absolutePath
+    }
     testLogging {
         events 'passed', 'failed', 'skipped'
         showStandardStreams = true

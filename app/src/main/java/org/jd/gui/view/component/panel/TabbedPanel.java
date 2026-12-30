@@ -41,17 +41,26 @@ public class TabbedPanel<T extends JComponent & UriGettable> extends JPanel impl
 
     protected void create() {
 		setLayout(cardLayout = new CardLayout());
-		add("panel", new JPanel());
+        JPanel empty = new JPanel(new GridBagLayout());
+        empty.setBackground(UiTokens.workspaceBackground());
+        JLabel hint = new JLabel("Select a file to preview");
+        hint.setForeground(UiTokens.mutedForeground());
+        empty.add(hint);
+        add("panel", empty);
 		add("tabs", tabbedPane = createTabPanel());
 	}
 
     protected JTabbedPane createTabPanel() {
         JTabbedPane tabPanel = new JTabbedPane() {
+            @Override public void updateUI() {
+                setUI(new WorkspaceTabbedPaneUI());
+            }
+
             @Override
             public String getToolTipText(MouseEvent e) {
                 int index = indexAtLocation(e.getX(), e.getY());
-                if (index != -1) {
-                    return ((JComponent)getTabComponentAt(index)).getToolTipText();
+                if (index != -1 && getTabComponentAt(index) instanceof JComponent header) {
+                    return header.getToolTipText();
                 }
                 return super.getToolTipText(e);
             }
@@ -72,13 +81,6 @@ public class TabbedPanel<T extends JComponent & UriGettable> extends JPanel impl
         return tabPanel;
 	}
 
-    protected static Color darker(Color c) {
-		return new Color(
-			Math.max((int)(c.getRed()  *0.85), 0),
-			Math.max((int)(c.getGreen()*0.85), 0),
-			Math.max((int)(c.getBlue() *0.85), 0),
-			c.getAlpha());
-	}
 
     public void addPage(String title, Icon icon, String tip, T page) {
         // 可聚焦关闭按钮：支持键盘 Tab 聚焦与 Space/Enter 关闭，并提供 accessible name
@@ -109,8 +111,8 @@ public class TabbedPanel<T extends JComponent & UriGettable> extends JPanel impl
         });
         tabCloseButton.addActionListener(e -> removeComponent(page));
 
-        JPanel tab = new JPanel(new BorderLayout());
-        tab.setBorder(BorderFactory.createEmptyBorder(2, 0, 3, 0));
+        JPanel tab = new JPanel(new BorderLayout(UiTokens.SPACE_SM, 0));
+        tab.setBorder(BorderFactory.createEmptyBorder(4, 0, 4, 0));
         tab.setOpaque(false);
         tab.setToolTipText(tip);
         tab.add(new JLabel(title, icon, JLabel.LEADING), BorderLayout.CENTER);

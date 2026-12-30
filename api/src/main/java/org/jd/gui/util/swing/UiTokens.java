@@ -44,7 +44,7 @@ public final class UiTokens {
 
     public static Border statusBarBorder() {
         return BorderFactory.createCompoundBorder(
-            BorderFactory.createMatteBorder(1, 0, 0, 0, borderColor()),
+            BorderFactory.createMatteBorder(1, 0, 0, 0, workspaceSeparator()),
             BorderFactory.createEmptyBorder(SPACE_XS, SPACE_SM, SPACE_XS, SPACE_SM));
     }
 
@@ -140,6 +140,30 @@ public final class UiTokens {
             color = blend(foreground(), bg, 0.75f);
         }
         return ensureContrast(color, bg, 1.5d);
+    }
+
+    public static Color workspaceBackground() {
+        return isDark() ? background() : new Color(0xFCFDFE);
+    }
+
+    public static Color workspaceChrome() {
+        return isDark() ? blend(foreground(), background(), 0.94f) : new Color(0xF0F3F8);
+    }
+
+    public static Color workspaceSeparator() {
+        return isDark() ? blend(foreground(), background(), 0.77f) : new Color(0xD5DDE9);
+    }
+
+    public static Color workspaceAccent() {
+        return isDark() ? new Color(0x90B7FF) : new Color(0x245BCF);
+    }
+
+    public static Color workspaceHover() {
+        return blend(workspaceAccent(), workspaceChrome(), 0.89f);
+    }
+
+    public static Color workspaceSelection() {
+        return blend(workspaceAccent(), workspaceBackground(), isDark() ? 0.77f : 0.84f);
     }
 
     public static Color cardBackground() {
